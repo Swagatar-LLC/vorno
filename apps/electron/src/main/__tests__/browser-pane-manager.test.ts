@@ -2430,6 +2430,42 @@ describe('BrowserPaneManager page pop-ups as child instances', () => {
     expect(manager.createForSession('sess-a')).toBe(openerId)
   })
 
+  // A1 D10: a pop-up instance has `pageView: null`; every command must use `pageWebContents`.
+  it('sends keys to a pop-up instance through CDP and the native fallback (pageView null)', async () => {
+    const openerId = manager.createForSession('sess-a')
+    const { popupWindow, popupId } = openPopupFrom(openerId)
+    const opener = (manager as any).instances.get(openerId)
+    const popup = (manager as any).instances.get(popupId)
+    expect(popup.pageView).toBeNull()
+
+    popup.cdp.pressKey = mock(async () => true)
+    opener.cdp.pressKey = mock(async () => true)
+    await manager.sendKey(popupId, { key: 'Enter' })
+    expect(popup.cdp.pressKey).toHaveBeenCalledWith('Enter', [])
+    expect(opener.cdp.pressKey).not.toHaveBeenCalled()
+
+    // CDP declines (unknown key or shortcut): native input events go to the pop-up's own page.
+    popup.cdp.pressKey = mock(async () => false)
+    const sendInputEvent = mock((_e: unknown) => {})
+    ;(popupWindow.webContents as unknown as { sendInputEvent: typeof sendInputEvent }).sendInputEvent = sendInputEvent
+    await manager.sendKey(popupId, { key: 'F13', modifiers: ['shift'] })
+    expect(sendInputEvent.mock.calls.map((c: any[]) => c[0].type)).toEqual(['keyDown', 'keyUp'])
+  })
+
+  it('takes agent-mode and region screenshots of a pop-up instance (pageView null)', async () => {
+    const openerId = manager.createForSession('sess-a')
+    const { popupWindow, popupId } = openPopupFrom(openerId)
+    const opener = (manager as any).instances.get(openerId)
+    expect((manager as any).instances.get(popupId).pageView).toBeNull()
+
+    const agentShot = await manager.screenshot(popupId, { mode: 'agent' })
+    expect(agentShot.imageBuffer.length).toBeGreaterThan(0)
+    const region = await manager.screenshotRegion(popupId, { x: 10, y: 20, width: 120, height: 80 })
+    expect(region.imageBuffer.length).toBeGreaterThan(0)
+    expect(popupWindow.webContents.capturePage).toHaveBeenCalled()
+    expect(opener.pageWebContents.capturePage).not.toHaveBeenCalled()
+  })
+
   it('closing a focused pop-up through destroyInstance also returns targeting to the opener', () => {
     const openerId = manager.createForSession('sess-a')
     const { popupId } = openPopupFrom(openerId)

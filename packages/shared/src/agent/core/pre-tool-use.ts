@@ -674,6 +674,17 @@ const BUILT_IN_MCP_SERVERS = new Set(['session']);
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 
 /**
+ * Claude Code tools that prompt in Ask mode by name (description shown in the prompt). Explore
+ * blocks them too. Keep in step with core/__tests__/claude-tool-classification.test.ts, which fails
+ * when the installed SDK knows a tool that has no classification.
+ */
+const ASK_PROMPT_TOOLS = new Map<string, string>([
+  ['SendMessage', 'SendMessage: send a message to another Claude session'],
+  ['Workflow', 'Workflow: run agents that can work in git worktrees'],
+  ['OfferChromeSetup', 'OfferChromeSetup: connect your own Chrome browser to the agent'],
+]);
+
+/**
  * Centralized PreToolUse pipeline.
  *
  * Synchronous except for the final result — all async work (source activation,
@@ -1069,6 +1080,29 @@ export function shouldPromptInAskMode(
   if (toolName === 'Monitor') {
     if (input.command === undefined) return null;
     return shouldPromptInAskMode('Bash', { command: input.command }, permissionManager, permissionsContext, plansFolderPath, onDebug);
+  }
+
+  // --- Claude Code tools Explore blocks by name: they send, spawn or connect outside Vorno's checks ---
+  if (ASK_PROMPT_TOOLS.has(toolName)) {
+    if (permissionManager.isCommandWhitelisted(toolName)) {
+      onDebug?.(`Auto-allowing "${toolName}" (previously approved)`);
+      return null;
+    }
+    return {
+      promptType: 'mcp_mutation',
+      description: ASK_PROMPT_TOOLS.get(toolName)!,
+      command: toolName,
+      remember: { kind: 'command', key: toolName },
+    };
+  }
+
+  // --- Agent/Task with isolation: a git worktree or remote environment Vorno does not see into ---
+  if ((toolName === 'Agent' || toolName === 'Task') && input.isolation) {
+    return {
+      promptType: 'mcp_mutation',
+      description: `${toolName} with isolation: ${String(input.isolation)}`,
+      command: toolName,
+    };
   }
 
   // --- Bash commands ---

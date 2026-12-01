@@ -290,7 +290,7 @@ describe('Conductor × Headroom (SUV-0024)', () => {
     await runChain(makeRunner(adapter), 'r1');
 
     expect(adapter.compressCalls.length).toBe(1);
-    const prompt = host.promptFor('design');
+    const prompt = host.promptFor('design') ?? '';
     expect(prompt).toContain('[compressed:handle-1]');
     expect(prompt).not.toContain('line two');
     expect(prompt.endsWith('Design from scratch')).toBe(true);
