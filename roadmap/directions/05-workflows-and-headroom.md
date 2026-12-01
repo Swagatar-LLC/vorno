@@ -18,6 +18,7 @@ related-plans:
   - PLAN-047-per-session-browser-isolation-and-lifecycle.md
   - PLAN-051-retire-memory-provider-workers-with-agent-lifecycles.md
   - PLAN-055-auto-handoff-at-the-context-warning-threshold.md
+  - PLAN-058-integrate-upstream-v0-15-0-through-v0-16-2.md
 ---
 
 # Direction 5 — Durable Workflows & Headroom

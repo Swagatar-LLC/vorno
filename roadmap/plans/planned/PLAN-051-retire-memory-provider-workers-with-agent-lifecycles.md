@@ -5,9 +5,9 @@ status: planned
 direction: DIR-05
 owner: jh
 created: 2026-09-05
-updated: 2026-09-05
+updated: 2026-11-30
 related: [ADR-0031]
-related-suvs: []
+related-suvs: [SUV-0077-retire-memory-provider-workers-on-every-agent-teardown.md]
 blocked-by: []
 ---
 
@@ -148,3 +148,5 @@ not add network egress, telemetry, or log memory contents.
 ## Status log
 
 - `2026-09-05` — created in `planned/` from Issue #195; pending Jeff review.
+- `2026-11-30` — Jeff authorized fixing Issue #195 alongside the v0.16.2
+  migration (review gate 1); decomposed into SUV-0077. Still `planned/`.
