@@ -151,10 +151,10 @@ export function registerPrWatchHandlers(server: RpcServer, deps: HandlerDeps): v
   })
 
   server.handle(RPC_CHANNELS.prWatch.SET_AUTO_MERGE, async (_ctx, sessionId: string, ref: string, enabled: boolean, method?: PrMergeMethod): Promise<PrAutoMergeToolResult> => {
-    // Host gate (SUV-0076, key P1): refuse turning it on. Turning it off passes through so a PR that
-    // already had GitHub auto-merge enabled (before this build, or from github.com) can still be
-    // switched off from the chip; that only removes authority.
-    if (!PR_AUTO_MERGE_AVAILABLE && enabled !== false) return { ok: false, error: hostCapabilityDisabledMessage('PR auto-merge') }
+    // Host gate (SUV-0076, key P1; R2 N8): while PR auto-merge is off, refuse both directions
+    // without calling GitHub. Disabling also sends a GitHub mutation, and the posture is that this
+    // host sends none while the capability is off.
+    if (!PR_AUTO_MERGE_AVAILABLE) return { ok: false, error: hostCapabilityDisabledMessage('PR auto-merge') }
     return ops.setAutoMerge(sessionId, ref, enabled, method)
   })
 
