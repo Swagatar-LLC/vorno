@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'bun:test'
 import { RPC_CHANNELS } from '@craft-agent/shared/protocol'
+import { CRAFTY_AVAILABLE, hostCapabilityDisabledMessage } from '@craft-agent/core/host-capabilities'
 import type { HandlerFn, RequestContext, RpcServer } from '../../transport/types'
 import type { HandlerDeps } from '../handler-deps'
 import { registerSessionsHandlers } from './sessions'
 
 /** The sessions handlers over a stand-in session manager: what each call reached. */
-function harness() {
+function harness(craftyAvailable = true) {
   const handlers = new Map<string, HandlerFn>()
   const server: RpcServer = {
     handle(channel, handler) { handlers.set(channel, handler) },
@@ -30,7 +31,7 @@ function harness() {
     },
   }
   const log = { info() {}, warn() {}, error() {}, debug() {} }
-  registerSessionsHandlers(server, { sessionManager, platform: { logger: log } } as unknown as HandlerDeps)
+  registerSessionsHandlers(server, { sessionManager, platform: { logger: log } } as unknown as HandlerDeps, craftyAvailable)
   const call = (channel: string, ctx: Partial<RequestContext>, ...args: unknown[]) => {
     const handler = handlers.get(channel)
     if (!handler) throw new Error(`${channel} isn't registered`)
@@ -56,6 +57,16 @@ describe('sessions:getMetadata', () => {
     const { call } = harness()
     expect(await call(RPC_CHANNELS.sessions.GET_METADATA, {}, 'known')).toMatchObject({ id: 'known' })
     expect(await call(RPC_CHANNELS.sessions.GET_METADATA, {}, 'missing')).toBeNull()
+  })
+})
+
+describe('sessions:runUtilityCompletion with Crafty off on this host (default build)', () => {
+  it('refuses without running a completion', async () => {
+    expect(CRAFTY_AVAILABLE).toBe(false)
+    const { call, calls } = harness(CRAFTY_AVAILABLE)
+    await expect(call(RPC_CHANNELS.sessions.RUN_UTILITY_COMPLETION, {}, 'ws', 'Translate: hi', { model: 'claude-opus-5-5' }))
+      .rejects.toThrow(hostCapabilityDisabledMessage('Crafty'))
+    expect(calls).toEqual([])
   })
 })
 

@@ -3,6 +3,7 @@ import { join } from 'path'
 import { RPC_CHANNELS, type FileAttachment, type SendMessageOptions, type SessionEvent } from '@craft-agent/shared/protocol'
 import type { StoredAttachment } from '@craft-agent/core/types'
 import { getWorkspaceByNameOrId } from '@craft-agent/shared/config'
+import { CRAFTY_AVAILABLE, hostCapabilityDisabledMessage } from '@craft-agent/core/host-capabilities'
 import { perf } from '@craft-agent/shared/utils'
 import { USER_ORIGIN } from '@craft-agent/shared/statuses'
 import { isValidThinkingLevel, THINKING_LEVEL_IDS } from '@craft-agent/shared/agent/thinking-levels'
@@ -138,7 +139,12 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.IMPORT_REMOTE_TRANSFER,
 ] as const
 
-export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): void {
+export function registerSessionsHandlers(
+  server: RpcServer,
+  deps: HandlerDeps,
+  /** Test seam only; production uses the compile-time host capability. */
+  craftyAvailable: boolean = CRAFTY_AVAILABLE,
+): void {
   const { sessionManager, platform } = deps
   const log = platform.logger
 
@@ -217,12 +223,14 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
 
   // One completion outside any session (Crafty's Rewrite and Translate): nothing is stored. A client
   // can already run whole turns, so this adds no capability; the cap only keeps out runaway input.
+  // Only Crafty calls it, so it is refused on a host where Crafty is off (SUV-0076 posture).
   server.handle(RPC_CHANNELS.sessions.RUN_UTILITY_COMPLETION, async (
     _ctx,
     workspaceId: string,
     prompt: string,
     options?: { llmConnection?: unknown; model?: unknown },
   ) => {
+    if (!craftyAvailable) throw new Error(hostCapabilityDisabledMessage('Crafty'))
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('The prompt is empty.')
     if (prompt.length > MAX_UTILITY_PROMPT_CHARS) {
       throw new Error(`The prompt is too long (over ${MAX_UTILITY_PROMPT_CHARS} characters).`)
