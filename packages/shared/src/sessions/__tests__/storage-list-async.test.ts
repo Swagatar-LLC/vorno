@@ -74,6 +74,44 @@ describe('listSessionsAsync()', () => {
     expect(result.map(s => s.id)).toEqual(['s-good']);
   });
 
+  // SUV-0066: unsent draft text must not leave through the public listing.
+  function writeSessionWithDraft(root: string, id: string): void {
+    const header = {
+      id,
+      workspaceRootPath: root,
+      createdAt: 1,
+      lastUsedAt: 1,
+      messageCount: 0,
+      tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, contextTokens: 0, costUsd: 0 },
+      pendingPlanExecution: {
+        planPath: '/tmp/plan.md',
+        draftInputSnapshot: 'SECRET-UNSENT-DRAFT',
+        awaitingCompaction: true,
+        executionDispatched: false,
+      },
+    };
+    writeSession(root, id, 1, `${JSON.stringify(header)}\n`);
+  }
+
+  it('strips pendingPlanExecution (and its draftInputSnapshot) at runtime', async () => {
+    const root = makeWorkspace();
+    writeSessionWithDraft(root, 's-draft');
+
+    const result = await listSessionsAsync(root);
+    expect(result.map(s => s.id)).toEqual(['s-draft']);
+    expect('pendingPlanExecution' in result[0]!).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('SECRET-UNSENT-DRAFT');
+  });
+
+  it('listSessionsWithPendingPlanAsync (internal) keeps the snapshot for hydration', async () => {
+    const root = makeWorkspace();
+    writeSessionWithDraft(root, 's-draft');
+
+    const { listSessionsWithPendingPlanAsync } = await import('../internal.ts');
+    const result = await listSessionsWithPendingPlanAsync(root);
+    expect(result[0]?.pendingPlanExecution?.draftInputSnapshot).toBe('SECRET-UNSENT-DRAFT');
+  });
+
   it('respects the concurrency option (still returns every session)', async () => {
     const root = makeWorkspace();
     for (let i = 0; i < 10; i++) writeSession(root, `s-${i}`, i);

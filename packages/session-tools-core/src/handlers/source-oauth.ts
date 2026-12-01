@@ -18,6 +18,7 @@ import type {
   MicrosoftService,
 } from '../types.ts';
 import { MICROSOFT_SERVICES } from '../types.ts';
+import { OAUTH_RELAY_CALLBACK_URL } from '@craft-agent/core/branding';
 import { successResponse, errorResponse } from '../response.ts';
 import { generateRequestId } from '../source-helpers.ts';
 import { basename } from 'node:path';
@@ -333,7 +334,7 @@ export async function handleMicrosoftOAuthTrigger(
       `Microsoft OAuth is not configured for source '${sourceSlug}': this build has no built-in Microsoft app.
 
 Register your own app in the Microsoft Entra admin center (App registrations → New registration):
-- Platform "Mobile and desktop applications" with the redirect URIs https://thecraftagents.com/auth/callback and http://localhost/callback
+- Platform "Mobile and desktop applications" with the redirect URIs ${OAUTH_RELAY_CALLBACK_URL} and http://localhost/callback
 - No client secret
 
 Then add its IDs to the source's config.json:

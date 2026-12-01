@@ -31,6 +31,7 @@ describe('internal session seams', () => {
       // The point of the split. If either of these ever appears here, the
       // narrowing is gone and the next caller will find it by autocomplete.
       expect('listSessionsWithPendingPlan' in sessionsBarrel).toBe(false);
+      expect('listSessionsWithPendingPlanAsync' in sessionsBarrel).toBe(false);
       expect('installSingletonCommitHooksForTesting' in sessionsBarrel).toBe(false);
       expect('setSingletonCommitHooksForTesting' in sessionsBarrel).toBe(false);
     });

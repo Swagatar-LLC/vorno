@@ -470,11 +470,15 @@ export function listSessionsWithPendingPlan(workspaceRootPath: string): SessionM
  * cloud-evicted, or slower than `perFileTimeoutMs` — are skipped and counted,
  * never thrown, so one unreadable session can't drop the whole list or block
  * startup. Parity with listSessions for healthy sessions.
+ *
+ * Internal variant: keeps `pendingPlanExecution` (with `draftInputSnapshot`).
+ * Reach it via `@craft-agent/shared/sessions/internal` for startup hydration
+ * only; the public {@link listSessionsAsync} strips it (SUV-0066).
  */
-export async function listSessionsAsync(
+export async function listSessionsWithPendingPlanAsync(
   workspaceRootPath: string,
   opts?: { perFileTimeoutMs?: number; concurrency?: number },
-): Promise<SessionMetadata[]> {
+): Promise<SessionMetadataWithPendingPlan[]> {
   const span = perf.span('session.listSessionsAsync');
   const sessionsDir = getWorkspaceSessionsPath(workspaceRootPath);
   if (!existsSync(sessionsDir)) {
@@ -517,6 +521,17 @@ export async function listSessionsAsync(
   const sorted = sessions.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
   span.end();
   return sorted;
+}
+
+/**
+ * Async, resilient session listing (#1113) with `pendingPlanExecution`
+ * REMOVED at runtime, same as {@link listSessions} (SUV-0066).
+ */
+export async function listSessionsAsync(
+  workspaceRootPath: string,
+  opts?: { perFileTimeoutMs?: number; concurrency?: number },
+): Promise<SessionMetadata[]> {
+  return (await listSessionsWithPendingPlanAsync(workspaceRootPath, opts)).map(stripPendingPlan);
 }
 
 /**

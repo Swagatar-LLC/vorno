@@ -47,7 +47,6 @@ import { loadWorkspaceConfig, loadEffectiveHeadroomConfig, type WorkspaceConfig 
 import { createSessionHeadroomAdapter, buildHeadroomStatsReport } from '@craft-agent/shared/headroom'
 import {
   // Session persistence functions
-  listSessionsAsync as listStoredSessionsAsync,
   loadSession as loadStoredSession,
   saveSession as saveStoredSession,
   createSession as createStoredSession,
@@ -132,10 +131,10 @@ import type { SummarizeCallback } from '@craft-agent/shared/sources'
 import { type ThinkingLevel, DEFAULT_THINKING_LEVEL, normalizeThinkingLevel } from '@craft-agent/shared/agent/thinking-levels'
 import { evaluateAutoLabels, autoLabelMatchToEntry, newAutoLabelEntries, type AutoLabelMatch } from '@craft-agent/shared/labels/auto'
 import { listLabels, loadLabelConfig, isValidLabelId } from '@craft-agent/shared/labels/storage'
-// Startup hydration now uses upstream's `listSessionsAsync` (barrel), whose
-// `headerToMetadata` keeps `pendingPlanExecution` at runtime. The fork's
-// off-barrel `listSessionsWithPendingPlan` (sessions/internal.ts, SUV-0066) is
-// no longer called here; see G1a follow-ups for the privacy gap this leaves.
+// Startup hydration needs `pendingPlanExecution` (incl. draftInputSnapshot), so it
+// asks for it by name through the off-barrel internal seam (SUV-0066). The barrel's
+// `listSessionsAsync` strips it at runtime.
+import { listSessionsWithPendingPlanAsync as listStoredSessionsAsync } from '@craft-agent/shared/sessions/internal'
 import { extractLabelId, resolveSessionLabels, findTaskItemLabelId, LabelEntrySet, canonicalizeSessionLabels, foldsValueCase, type LabelConfig } from '@craft-agent/shared/labels'
 import { ensureLabelsExist, ensureTaskItemLabel } from '@craft-agent/shared/labels/crud'
 import { loadStatusConfig } from '@craft-agent/shared/statuses/storage'
@@ -9338,13 +9337,17 @@ export class SessionManager implements ISessionManager {
         await this.flushSession(managed.id)
       }
 
-      // Emit user_message event so UI can confirm the optimistic message
+      // Emit user_message event so UI can confirm the optimistic message.
+      // freshTurn (A1 D4): this emission starts a brand-new turn, so a REST
+      // route still streaming the previous turn ends there. Steer and queued
+      // emissions never carry it. Older peers ignore the field.
       this.sendEvent({
         type: 'user_message',
         sessionId,
         message: userMessage,
         status: 'accepted',
-        optimisticMessageId: options?.optimisticMessageId
+        optimisticMessageId: options?.optimisticMessageId,
+        freshTurn: true,
       }, managed.workspace.id)
 
       // If this is the first user message and no title exists, set one immediately
