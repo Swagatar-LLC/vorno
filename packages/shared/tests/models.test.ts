@@ -222,8 +222,8 @@ describe('Claude 5 generation registry presence', () => {
     expect(getModelById('claude-fable-5')).toBeDefined();
   });
 
-  it('resolves "Fable" shortName to 5.1 (newest first)', () => {
-    expect(getModelIdByShortName('Fable')).toBe('claude-fable-5-1');
+  it('resolves "Fable" shortName to the newest Fable (5.2 since upstream v0.16.2)', () => {
+    expect(getModelIdByShortName('Fable')).toBe('claude-fable-5-2');
   });
 
   it('keeps adaptive-thinking-always-on detection for Fable 5.1', () => {

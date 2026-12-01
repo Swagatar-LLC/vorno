@@ -52,15 +52,18 @@ describe('parseStoredApiCredential', () => {
     expect(parseStoredApiCredential(WRAPPED, { authType: 'header', headerName: 'x-goog-api-key' })).toBe(KEY);
   });
 
-  test('header auth without configured names retains the raw credential', () => {
+  // Upstream v0.15.1 semantics (adopted in the v0.16.2 merge): a stored header map is sent under
+  // the name the user typed. Object secrets are still never spread, because parseJsonHeaderMap
+  // accepts only header names with single-line values (see the service-account cases).
+  test('header auth without headerName returns a header map', () => {
     const cred = parseStoredApiCredential(WRAPPED, { authType: 'header' });
-    expect(isMultiHeaderCredential(cred)).toBe(false);
-    expect(cred).toBe(WRAPPED);
+    expect(isMultiHeaderCredential(cred)).toBe(true);
+    expect(cred).toEqual({ 'x-goog-api-key': KEY });
   });
 
-  test('object key that differs from headerName retains the raw credential', () => {
-    // Only configured header names authorize interpreting stored JSON as a map.
-    expect(parseStoredApiCredential(WRAPPED, { authType: 'header', headerName: 'X-API-Key' })).toBe(WRAPPED);
+  test('object key that differs from headerName is kept as a header map', () => {
+    // The user typed the value under this name in the prompt; send it under that name.
+    expect(parseStoredApiCredential(WRAPPED, { authType: 'header', headerName: 'X-API-Key' })).toEqual({ 'x-goog-api-key': KEY });
   });
 
   test('headerNames fully present returns the map, partially present returns raw', () => {
