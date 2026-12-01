@@ -9,6 +9,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./branding": "./src/branding.ts",
+    "./host-capabilities": "./src/host-capabilities.ts",
     "./types": "./src/types/index.ts",
     "./utils": "./src/utils/index.ts"
   },

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import type { SessionToolContext, PrWatchToolCallbacks, PrToolStatusResult } from '../context.ts';
-import { handlePrStatus, handlePrBind, handlePrUnbind, handlePrSetAutoMerge } from './pr-tools.ts';
+import { hostCapabilityDisabledMessage } from '@craft-agent/core/host-capabilities';
+import { handlePrStatus, handlePrBind, handlePrUnbind, handlePrSetAutoMerge, setAutoMergeViaWatcher } from './pr-tools.ts';
 
 function ctxWith(prWatch?: Partial<PrWatchToolCallbacks>): SessionToolContext {
   return { prWatch } as unknown as SessionToolContext;
@@ -15,7 +16,6 @@ describe('pr tools: unavailable when ctx.prWatch is missing', () => {
       await handlePrStatus(ctx, {}),
       await handlePrBind(ctx, { pr: '123' }),
       await handlePrUnbind(ctx, { pr: '123' }),
-      await handlePrSetAutoMerge(ctx, { pr: '123', enabled: true }),
     ]) {
       expect(result.isError).toBe(true);
       expect(text(result)).toContain('unavailable');
@@ -66,10 +66,30 @@ describe('pr_unbind', () => {
   });
 });
 
-describe('pr_set_auto_merge', () => {
+describe('pr_set_auto_merge host gate (P1)', () => {
+  it('refuses with the host message and never reaches the watcher', async () => {
+    let called = false;
+    const ctx = ctxWith({ setAutoMerge: async () => { called = true; return { ok: true, enabled: true }; } });
+    for (const enabled of [true, false]) {
+      const result = await handlePrSetAutoMerge(ctx, { pr: '7', enabled, method: 'squash' });
+      expect(result.isError).toBe(true);
+      expect(text(result)).toBe(`[ERROR] ${hostCapabilityDisabledMessage('PR auto-merge')}`);
+    }
+    expect(called).toBe(false);
+  });
+});
+
+// The logic behind the gate, kept under test for when the capability is enabled.
+describe('pr_set_auto_merge (behind the gate)', () => {
+  it('is unavailable when ctx.prWatch is missing', async () => {
+    const result = await setAutoMergeViaWatcher(ctxWith(undefined), { pr: '123', enabled: true });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('unavailable');
+  });
+
   it('requires the enabled flag', async () => {
     const ctx = ctxWith({ setAutoMerge: async () => ({ ok: true, enabled: true }) });
-    const result = await handlePrSetAutoMerge(ctx, { pr: '7' } as never);
+    const result = await setAutoMergeViaWatcher(ctx, { pr: '7' } as never);
     expect(result.isError).toBe(true);
     expect(text(result)).toContain('enabled is required');
   });
@@ -77,7 +97,7 @@ describe('pr_set_auto_merge', () => {
   it('passes the method through and returns the new state', async () => {
     let seen: unknown;
     const ctx = ctxWith({ setAutoMerge: async (input) => { seen = input; return { ok: true, enabled: true, method: 'squash' }; } });
-    const result = await handlePrSetAutoMerge(ctx, { pr: '7', enabled: true, method: 'squash' });
+    const result = await setAutoMergeViaWatcher(ctx, { pr: '7', enabled: true, method: 'squash' });
     expect(result.isError).toBe(false);
     expect(seen).toEqual({ ref: '7', enabled: true, method: 'squash' });
     expect(JSON.parse(text(result))).toMatchObject({ ok: true, enabled: true, method: 'squash' });

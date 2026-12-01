@@ -9,6 +9,7 @@
 
 import { RPC_CHANNELS, type PrAutoFixResult, type PrDetails, type PrMergeMethod, type PrWatchSessionState } from '@craft-agent/shared/protocol'
 import { getWorkspaceByNameOrId } from '@craft-agent/shared/config'
+import { PR_AUTO_FIX_AVAILABLE, PR_AUTO_MERGE_AVAILABLE, hostCapabilityDisabledMessage } from '@craft-agent/core/host-capabilities'
 import type {
   PrBindToolResult,
   PrUnbindToolResult,
@@ -150,10 +151,17 @@ export function registerPrWatchHandlers(server: RpcServer, deps: HandlerDeps): v
   })
 
   server.handle(RPC_CHANNELS.prWatch.SET_AUTO_MERGE, async (_ctx, sessionId: string, ref: string, enabled: boolean, method?: PrMergeMethod): Promise<PrAutoMergeToolResult> => {
+    // Host gate (SUV-0076, key P1): refuse turning it on. Turning it off passes through so a PR that
+    // already had GitHub auto-merge enabled (before this build, or from github.com) can still be
+    // switched off from the chip; that only removes authority.
+    if (!PR_AUTO_MERGE_AVAILABLE && enabled !== false) return { ok: false, error: hostCapabilityDisabledMessage('PR auto-merge') }
     return ops.setAutoMerge(sessionId, ref, enabled, method)
   })
 
   server.handle(RPC_CHANNELS.prWatch.SET_AUTO_FIX, async (_ctx, sessionId: string, prId: string, enabled: boolean): Promise<PrAutoFixResult> => {
+    // Host gate (key P1): refuse turning it on; the renderer gets { ok: false, error }. Turning it off
+    // passes through so a stale stored autoFix:true can be cleared (the monitor never runs it anyway).
+    if (!PR_AUTO_FIX_AVAILABLE && enabled !== false) return { ok: false, error: hostCapabilityDisabledMessage('PR auto-fix') }
     return ops.setAutoFix(sessionId, prId, enabled)
   })
 }

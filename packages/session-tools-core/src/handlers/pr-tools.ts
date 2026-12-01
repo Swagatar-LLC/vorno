@@ -9,6 +9,7 @@
 import type { SessionToolContext, PrToolMergeMethod } from '../context.ts';
 import type { ToolResult } from '../types.ts';
 import { successResponse, errorResponse } from '../response.ts';
+import { PR_AUTO_MERGE_AVAILABLE, hostCapabilityDisabledMessage } from '@craft-agent/core/host-capabilities';
 
 const PR_UNAVAILABLE =
   'PR tools are unavailable here — they need Coding mode on the workspace server. If this is a coding session, there is nothing to do.';
@@ -86,7 +87,18 @@ export interface PrSetAutoMergeArgs {
   method?: PrToolMergeMethod;
 }
 
+/**
+ * The tool's entry point. Host gate (SUV-0076, key P1): while PR_AUTO_MERGE_AVAILABLE is false it
+ * refuses both directions and makes no GitHub call. The tool is also withheld from every tool list
+ * (getSessionToolDefs), so this only fires for a direct or stale call.
+ */
 export async function handlePrSetAutoMerge(ctx: SessionToolContext, args: PrSetAutoMergeArgs): Promise<ToolResult> {
+  if (!PR_AUTO_MERGE_AVAILABLE) return errorResponse(hostCapabilityDisabledMessage('PR auto-merge'));
+  return setAutoMergeViaWatcher(ctx, args);
+}
+
+/** The ungated logic behind {@link handlePrSetAutoMerge}; exported for tests. */
+export async function setAutoMergeViaWatcher(ctx: SessionToolContext, args: PrSetAutoMergeArgs): Promise<ToolResult> {
   if (!ctx.prWatch) return errorResponse(PR_UNAVAILABLE);
   if (!args.pr?.trim()) return errorResponse('pr is required — a PR URL, owner/repo#123, or a number for this repo.');
   if (typeof args.enabled !== 'boolean') return errorResponse('enabled is required (true to turn auto-merge on, false to turn it off).');

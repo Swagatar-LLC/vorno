@@ -152,7 +152,8 @@ describe('session tool filtering helpers', () => {
 
     it('keeps only the always-on coding tools in a bare coding session', () => {
       const pages = ['list_pages', 'get_page', 'create_page', 'update_page', 'write_page_data', 'delete_page'];
-      const prTools = ['pr_status', 'pr_bind', 'pr_unbind', 'pr_set_auto_merge'];
+      // pr_set_auto_merge stays registered but is withheld while PR_AUTO_MERGE_AVAILABLE is false (P1)
+      const prTools = ['pr_status', 'pr_bind', 'pr_unbind'];
       expect(names({ profile: 'coding' })).toEqual([
         'SubmitPlan', 'mermaid_validate', 'source_test', 'transform_data', 'send_developer_feedback', 'call_llm', 'spawn_session',
         'browser_tool', ...pages, ...prTools, 'get_session_info', 'list_sessions', 'list_background_tasks',
@@ -201,4 +202,22 @@ describe('session tool filtering helpers', () => {
     expect(getSessionToolDefs().some(d => d.name === 'browser_tool')).toBe(true);
     expect(getSessionToolDefs({ includeBrowser: false }).some(d => d.name === 'browser_tool')).toBe(false);
   });
+});
+
+describe('PR auto-merge host gate (P1: PR_AUTO_MERGE_AVAILABLE is false)', () => {
+  const read = ['pr_status', 'pr_bind', 'pr_unbind'];
+  for (const profile of [undefined, 'default', 'coding'] as const) {
+    it(`withholds pr_set_auto_merge from the ${profile ?? 'unset'} profile (Claude and Pi views), keeps the read-only PR tools`, () => {
+      const claude = getSessionToolDefs({ profile }).map(d => d.name);
+      const pi = getToolDefsAsJsonSchema({ profile, prefix: 'mcp__session__' }).map(d => d.name);
+      expect(claude).not.toContain('pr_set_auto_merge');
+      expect(pi).not.toContain('mcp__session__pr_set_auto_merge');
+      if (profile === 'coding') {
+        for (const name of read) {
+          expect(claude).toContain(name);
+          expect(pi).toContain(`mcp__session__${name}`);
+        }
+      }
+    });
+  }
 });

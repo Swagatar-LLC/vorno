@@ -21,6 +21,7 @@
  */
 
 import type { PrWatchSessionState } from '@craft-agent/shared/protocol'
+import { PR_AUTO_FIX_AVAILABLE } from '@craft-agent/core/host-capabilities'
 import { AUTO_FIX_INTERVAL_MS, autoFixApplies, autoFixMessage, canFixLocally, hasNewReviewFeedback } from '@craft-agent/shared/pr-watch'
 import type { ISessionManager } from '../handlers/session-manager-interface'
 import { parsePrReference } from '../services/pr-watch/pr-ref'
@@ -36,6 +37,11 @@ export interface AutoFixMonitorDeps {
   resolveWorkspaceRootPath: (workspaceId: string) => string | null
   now?: () => number
   log?: (message: string) => void
+  /**
+   * Test seam for the logic behind the host gate. Production never sets it, so it is
+   * PR_AUTO_FIX_AVAILABLE (false in this build).
+   */
+  hostAllowsAutoFix?: boolean
 }
 
 export interface AutoFixMonitor {
@@ -78,6 +84,11 @@ export function createAutoFixMonitor(deps: AutoFixMonitorDeps): AutoFixMonitor {
   }
 
   async function doSync(sessionId: string): Promise<void> {
+    // Host gate (SUV-0076, key P1): a stored autoFix:true never arms the monitor, so no turn is scheduled.
+    if (!(deps.hostAllowsAutoFix ?? PR_AUTO_FIX_AVAILABLE)) {
+      disarm(sessionId)
+      return
+    }
     const registry = deps.getRegistry()
     const session = deps.sessionManager.getSessionSnapshot(sessionId)
     if (!registry || !session?.codingMode || session.isArchived || !hasAutoFix(sessionId)) {

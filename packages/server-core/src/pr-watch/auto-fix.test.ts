@@ -17,7 +17,7 @@ function summary(overrides: Partial<PrSummary> = {}): PrSummary {
 const ready = (overrides: Partial<PrSummary> = {}): PrWatchSessionState =>
   ({ kind: 'ready', prs: [{ id: ENTRY_ID, origin: 'branch', summary: summary(overrides) }] })
 
-function setup(options: { session?: Record<string, unknown>; autoFix?: boolean; subscribeState?: PrWatchSessionState } = {}) {
+function setup(options: { session?: Record<string, unknown>; autoFix?: boolean; subscribeState?: PrWatchSessionState; hostAllowsAutoFix?: boolean } = {}) {
   let clock = 1_000_000
   let tokens = ['t:A:1', 't:B:2']
   let wakeResult = true
@@ -50,6 +50,8 @@ function setup(options: { session?: Record<string, unknown>; autoFix?: boolean; 
     sessionManager: sessionManager as any,
     resolveWorkspaceRootPath: () => '/ws',
     now: () => clock,
+    // The suites below test the monitor logic behind the host gate; the gate suite passes undefined (production default)
+    hostAllowsAutoFix: 'hostAllowsAutoFix' in options ? options.hostAllowsAutoFix : true,
   })
   const flush = async () => { for (let i = 0; i < 3; i++) await new Promise(r => setTimeout(r, 0)) }
   return {
@@ -63,6 +65,19 @@ function setup(options: { session?: Record<string, unknown>; autoFix?: boolean; 
     async push(state: PrWatchSessionState) { this.monitor.onState('s1', state); await flush() },
   }
 }
+
+describe('auto-fix host gate (P1: PR_AUTO_FIX_AVAILABLE is false)', () => {
+  it('stored autoFix:true never arms, subscribes or starts a turn', async () => {
+    const t = setup({ subscribeState: ready(), hostAllowsAutoFix: undefined })
+    await t.monitor.sync('s1')
+    await t.monitor.armAll()
+    await t.push(ready())
+    expect(t.calls.subscribe).toEqual([])
+    expect(t.calls.fetch).toBe(0)
+    expect(t.calls.wake).toEqual([])
+    expect(t.monitor.armedSessions()).toEqual([])
+  })
+})
 
 describe('auto-fix arming', () => {
   it('arms with its own subscription while auto-fix is on, and disarms when it goes off', async () => {

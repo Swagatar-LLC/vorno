@@ -10,6 +10,7 @@
  */
 
 import type { PrWatchToolCallbacks } from '@craft-agent/session-tools-core'
+import { PR_AUTO_MERGE_AVAILABLE, hostCapabilityDisabledMessage } from '@craft-agent/core/host-capabilities'
 import type { ISessionManager } from '../handlers/session-manager-interface'
 import type { PrWatchRegistry } from '../services/pr-watch/registry'
 import type { AutoFixMonitor } from './auto-fix'
@@ -47,6 +48,8 @@ export function buildPrWatchToolCallbacks(deps: PrWatchToolCallbacksDeps): PrWat
       return ops().unbind(deps.sessionId, input.ref)
     },
     async setAutoMerge(input) {
+      // Host gate (key P1), defense in depth behind handlePrSetAutoMerge: no GitHub call while off.
+      if (!PR_AUTO_MERGE_AVAILABLE) return { ok: false, error: hostCapabilityDisabledMessage('PR auto-merge') }
       return ops().setAutoMerge(deps.sessionId, input.ref, input.enabled, input.method)
     },
   }

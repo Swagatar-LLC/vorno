@@ -50,6 +50,7 @@ import { handleListSessions } from './handlers/list-sessions.ts';
 import { handleListBackgroundTasks } from './handlers/list-background-tasks.ts';
 import { handleCreateTask } from './handlers/create-task.ts';
 import { handleProjectMemoryAppend } from './handlers/project-memory.ts';
+import { PR_AUTO_MERGE_AVAILABLE } from '@craft-agent/core/host-capabilities';
 import {
   handleListPages,
   handleGetPage,
@@ -988,6 +989,10 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
       return false;
     }
     if (!includeBrowser && def.name === 'browser_tool') {
+      return false;
+    }
+    // Host gate (SUV-0076, key P1): never advertise auto-merge while the host has it off.
+    if (!PR_AUTO_MERGE_AVAILABLE && def.name === 'pr_set_auto_merge') {
       return false;
     }
     if (coding && !keptInCodingProfile(def.name, options)) {
