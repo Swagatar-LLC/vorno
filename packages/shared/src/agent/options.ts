@@ -239,6 +239,11 @@ export function buildClaudeSubprocessEnv(
     // attempt to nest sessions. We must remove it for standalone server usage.
     delete env.CLAUDECODE;
 
+    // Never let an ambient or overlaid CLAUDE_CODE_ARTIFACT turn on the SDK's Artifact tool
+    // (publishes to claude.ai, no host gate). Placed after every overlay above. The only
+    // sanctioned publisher (pages/claude-artifact.ts) sets it on its own env afterwards.
+    delete env.CLAUDE_CODE_ARTIFACT;
+
     // SDK 0.3.268 (Claude Code 2.1.268) stopped offering the task-tracking tools
     // (TodoWrite and the Task* family) by default on Opus ≤4.7, Sonnet ≤4.6 and
     // Haiku 4.5. Craft renders TodoWrite in the transcript regardless of model, so

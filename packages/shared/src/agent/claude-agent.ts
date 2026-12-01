@@ -1,4 +1,5 @@
 import { PRODUCT_NAME } from '../branding.ts';
+import { CLAUDE_DISALLOWED_SDK_TOOLS } from './claude-disallowed-tools.ts';
 import { query, tool, AbortError, type Query, type SDKMessage, type SDKUserMessage, type SDKAssistantMessageError, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultOptions, getTextCompletionOptions, resetClaudeConfigCheck, logSdkCliVersion } from './options.ts';
 // Local type for SDK user message content blocks (text, image, document)
@@ -1278,7 +1279,8 @@ export class ClaudeAgent extends BaseAgent {
       // - EnterPlanMode/ExitPlanMode: We use safe mode instead (user-controlled via UI)
       // - AskUserQuestion: Requires interactive UI to show question options to user
       // Note: Mini agents use a minimal tool list directly, so no additional blocking needed
-      const disallowedTools: string[] = ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'Skill'];
+      // Full list and reasons: claude-disallowed-tools.ts (includes Artifact, R2-B1)
+      const disallowedTools: string[] = [...CLAUDE_DISALLOWED_SDK_TOOLS];
 
       // Build MCP servers config
       // Mini agents: only session tools (config_validate) to minimize token usage
