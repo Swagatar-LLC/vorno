@@ -1,5 +1,6 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { CRAFTY_DOUBLE_TAP_VALUES, CRAFTY_OPEN_WITH_VALUES, setPersistedCraftyEnabled } from '@craft-agent/shared/config'
+import { CRAFTY_AVAILABLE, hostCapabilityDisabledMessage } from '@craft-agent/core/host-capabilities'
 import { normalizeThinkingLevel } from '@craft-agent/shared/agent/thinking-levels'
 import {
   CRAFTY_TRANSFORM_MAX_CHARS,
@@ -11,6 +12,7 @@ import {
   type CraftyPermissionKind,
   type CraftyPoint,
   type CraftySessionModel,
+  type CraftyStatus,
   type CraftyTargetRef,
   type CraftyTransformRequest,
 } from '../../shared/crafty'
@@ -63,11 +65,72 @@ function transformRequest(value: unknown): CraftyTransformRequest {
   return { invocationId, transform, text, model: sessionModel(fields.model), languageCode }
 }
 
+/** Why Crafty is off on this host (shown by Settings' blocked state). */
+export const CRAFTY_DISABLED_MESSAGE = hostCapabilityDisabledMessage('Crafty')
+
+/** Every channel the Crafty window itself calls; refused when Crafty is off. */
+const CRAFTY_WINDOW_CHANNELS = [
+  'crafty:nextEvent', 'crafty:cursor', 'crafty:setInteractive', 'crafty:focusPanel', 'crafty:hide',
+  'crafty:resignKey', 'crafty:createSession', 'crafty:listSessions', 'crafty:insert', 'crafty:captureRegion',
+  'crafty:useRecentScreenshot', 'crafty:openInCraft', 'crafty:openCraft', 'crafty:warp', 'crafty:transform',
+  'crafty:metric',
+] as const
+
+/**
+ * The status reported when Crafty is off on this host. Static: it never reads the stored setting
+ * or queries macOS permissions, so a stored `craftyEnabled: true` still reports `enabled: false`.
+ */
+export function disabledCraftyStatus(): CraftyStatus {
+  return {
+    supported: false,
+    enabled: false,
+    running: false,
+    shortcut: '',
+    shortcutRegistered: false,
+    accessibility: false,
+    screenRecording: 'unknown',
+    packaged: false,
+    follow: 'off',
+    target: null,
+    metricsPath: null,
+    unavailableReason: CRAFTY_DISABLED_MESSAGE,
+    doubleTap: 'off',
+    openWith: 'pie',
+    doubleTapRunning: false,
+    doubleTapProblem: undefined,
+  }
+}
+
+/**
+ * Crafty off on this host (CRAFTY_AVAILABLE=false): answer every `crafty:*` channel cleanly so
+ * Settings renders its blocked state instead of throwing, but construct no controller, register
+ * no global shortcut, fork no native helper and trigger no permission prompt. Settings writes
+ * return the disabled status without persisting; permission requests and the Crafty window's
+ * channels refuse.
+ */
+function registerDisabledCraftyIpc(): void {
+  const refuse = () => { throw new Error(CRAFTY_DISABLED_MESSAGE) }
+  ipcMain.handle('crafty:getStatus', () => disabledCraftyStatus())
+  ipcMain.handle('crafty:setEnabled', () => disabledCraftyStatus())
+  ipcMain.handle('crafty:setFollow', () => disabledCraftyStatus())
+  ipcMain.handle('crafty:setDoubleTap', () => disabledCraftyStatus())
+  ipcMain.handle('crafty:setOpenWith', () => disabledCraftyStatus())
+  ipcMain.handle('crafty:setTarget', refuse)
+  ipcMain.handle('crafty:openPermissionSettings', refuse)
+  ipcMain.handle('crafty:requestAccessibility', refuse)
+  for (const channel of CRAFTY_WINDOW_CHANNELS) ipcMain.handle(channel, refuse)
+}
+
 /**
  * Create the Crafty controller, register its `crafty:*` IPC (direct IPC, never on a remote
  * server: Crafty is a per-device feature) and start it when the setting is on.
+ * When Crafty is off on this host, returns null after registering refusing IPC only.
  */
-export function initCrafty(deps: CraftyDeps): CraftyController {
+export function initCrafty(deps: CraftyDeps, available: boolean = CRAFTY_AVAILABLE): CraftyController | null {
+  if (!available) {
+    registerDisabledCraftyIpc()
+    return null
+  }
   const crafty = new CraftyController(deps)
 
   // Settings (any window)

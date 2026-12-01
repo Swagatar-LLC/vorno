@@ -1485,7 +1485,9 @@ app.whenReady().then(async () => {
     }
 
     // Crafty (spike): the system-wide helper, macOS desktop only. Registers its IPC either way so
-    // Settings can show why it's unavailable; starts only when its setting is on.
+    // Settings can show why it's unavailable; starts only when its setting is on. With
+    // CRAFTY_AVAILABLE=false initCrafty registers refusing IPC only and returns null (no controller,
+    // shortcut, native helper or permission prompt), whatever the stored setting.
     if (!isHeadless && process.platform === 'darwin') {
       craftyController = initCrafty({
         windowManager: windows,
