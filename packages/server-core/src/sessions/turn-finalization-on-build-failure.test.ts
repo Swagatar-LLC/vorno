@@ -35,7 +35,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { sessionPersistenceQueue } from '@craft-agent/shared/sessions'
@@ -116,11 +116,15 @@ describe('a turn owned by a send that then fails to build its backend', () => {
     const managed = seed(id)
 
     let thrown: unknown
-    await sm.sendMessage(id, 'hello').catch(e => { thrown = e })
+    const outcome = await sm.sendMessageWithOutcome(id, 'hello').catch(e => { thrown = e })
 
     // Integration contract (A1 D5): the send resolves; the failure is reported
-    // as exactly one `error` event carrying the cause.
+    // as exactly one `error` event carrying the cause. SUV-0067's original
+    // claim -- the caller learns the send failed -- now holds through the
+    // outcome channel rather than a rejection.
     expect(thrown).toBeUndefined()
+    expect(outcome).toMatchObject({ ok: false })
+    expect((outcome as { error?: string }).error).toContain('setSessionPlatform')
     const errors = events.filter(e => e.type === 'error' && e.sessionId === id) as Array<{ error?: string }>
     expect(errors).toHaveLength(1)
     expect(errors[0]!.error).toContain('setSessionPlatform')
@@ -143,9 +147,12 @@ describe('a turn owned by a send that then fails to build its backend', () => {
     failAtPostInit('postInit failed: credential injection rejected')
 
     let thrown: unknown
-    await sm.sendMessage(id, 'hello').catch(e => { thrown = e })
+    const outcome = await sm.sendMessageWithOutcome(id, 'hello').catch(e => { thrown = e })
 
     expect(thrown).toBeUndefined()
+    // The caller learns the send failed (SUV-0067), via the outcome channel.
+    expect(outcome).toMatchObject({ ok: false })
+    expect((outcome as { error?: string }).error).toContain('postInit failed')
     const errors = events.filter(e => e.type === 'error' && e.sessionId === id) as Array<{ error?: string }>
     expect(errors).toHaveLength(1)
     expect(errors[0]!.error).toContain('postInit failed')
@@ -231,5 +238,91 @@ describe('a turn owned by a send that then fails to build its backend', () => {
     const startedAt = Date.now()
     await sm.flushAllSessions()
     expect(Date.now() - startedAt).toBeLessThan(1000)
+  }, 20000)
+})
+
+/**
+ * Callers that record a run's result must not read a resolved `sendMessage` as
+ * success: under the no-throw setup contract a backend that never starts
+ * resolves the send with one `error` event. Each caller learns of it through
+ * `sendMessageWithOutcome`, so history records ok:false and onFailure fires.
+ */
+describe('callers that record a send whose backend never starts', () => {
+  let root: string
+  let sm: SessionManager
+  let events: Array<{ type: string; sessionId?: string }>
+
+  beforeEach(() => {
+    sessionPersistenceQueue.reopenAfterFlushAll()
+    root = mkdtempSync(join(tmpdir(), 'sm-build-failure-callers-'))
+    sm = new SessionManager()
+    events = []
+    ;(sm as unknown as { sendEvent(e: { type: string; sessionId?: string }): void }).sendEvent = (e) => { events.push(e) }
+    ;(sm as unknown as { decisionFeatureActive(): boolean }).decisionFeatureActive = () => false
+  })
+
+  afterEach(() => {
+    sessionPersistenceQueue.reopenAfterFlushAll()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  function seed(id: string) {
+    const workspace = { id: WORKSPACE_ID, name: 'Build Failure WS', rootPath: root, createdAt: Date.now() }
+    const managed = createManagedSession({ id, name: 'callers' }, workspace as never, { messagesLoaded: true })
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, managed)
+    ;(sm as unknown as { getOrCreateAgent(m: Record<string, unknown>): Promise<unknown> }).getOrCreateAgent = async (m) => {
+      m.agent = { getModel: () => 'test-model', forceAbort: () => {}, dispose: () => {} }
+      throw new Error('backend could not start')
+    }
+    return managed
+  }
+
+  it('send-message session action records ok:false', async () => {
+    seed('act')
+    const history: Array<{ ok: boolean }> = []
+    const priv = sm as unknown as {
+      appendSessionActionHistory(r: string, a: unknown, o: unknown, ok: boolean): Promise<void>
+      executeAutomationSessionAction(w: string, r: string, a: unknown): Promise<void>
+    }
+    priv.appendSessionActionHistory = async (_r, _a, _o, ok) => { history.push({ ok }) }
+    Object.defineProperty(sm, 'sessionTargetLookup', {
+      value: { getSessions: () => [{ id: 'act', workspaceId: WORKSPACE_ID, labels: [] }] },
+      configurable: true,
+    })
+    await priv.executeAutomationSessionAction(WORKSPACE_ID, root, { type: 'send-message', target: { id: 'act' }, message: 'go', matcherId: 'm1' })
+    expect(events.filter(e => e.type === 'error' && e.sessionId === 'act')).toHaveLength(1)
+    expect(history).toEqual([{ ok: false }])
+  })
+
+  it('executePromptAutomation reports the failed run (errorCount > 0)', async () => {
+    seed('auto')
+    ;(sm as unknown as { createSession(): Promise<{ id: string }> }).createSession = async () => ({ id: 'auto' })
+    const result = await sm.executePromptAutomation({ workspaceId: WORKSPACE_ID, workspaceRootPath: root, prompt: 'scheduled job' })
+    expect(result.errorCount ?? 0).toBeGreaterThan(0)
+  }, 20000)
+
+  it('prompt automation: history records ok:false and onFailure fires', async () => {
+    seed('auto2')
+    const priv = sm as unknown as Record<string, unknown>
+    priv.createSession = async () => ({ id: 'auto2' })
+    priv.automationLoopGuard = () => ({ run: true, depth: 1 })
+    priv.shouldRunPromptAutomation = async () => ({ run: true })
+    const onFailure: unknown[] = []
+    priv.fireAutomationOnFailure = (...args: unknown[]) => { onFailure.push(args[3]) }
+    await (priv.handleAutomationPromptsReady as (...a: unknown[]) => Promise<void>).call(sm, WORKSPACE_ID, root, [
+      { matcherId: 'm1', prompt: 'scheduled job', event: 'SchedulerTick', automationName: 'nightly' },
+    ])
+    const found: string[] = []
+    const walk = (dir: string) => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name)
+        if (e.isDirectory()) walk(p)
+        else if (e.name === 'automations-history.jsonl') found.push(p)
+      }
+    }
+    walk(root)
+    const history = found.flatMap(p => readFileSync(p, 'utf-8').trim().split('\n').map(l => JSON.parse(l) as { ok?: boolean }))
+    expect(history.some(h => h.ok === false)).toBe(true)
+    expect(onFailure.length).toBeGreaterThan(0)
   }, 20000)
 })

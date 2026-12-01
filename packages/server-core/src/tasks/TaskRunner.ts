@@ -57,6 +57,8 @@ export interface ConductorSessionHost {
    *  session_created by default), so the subtask appears on the board with its real title. */
   createSession(workspaceId: string, options: CreateSessionOptions): Promise<{ id: string }>;
   sendMessage(sessionId: string, message: string): Promise<void>;
+  /** Reports a turn that failed without rejecting (backend never started). SessionManager provides it. */
+  sendMessageWithOutcome?(sessionId: string, message: string): Promise<{ ok: true } | { ok: false; error: string }>;
   /**
    * `origin` classifies the caller for the closed-status gate in `SessionManager.setSessionStatus`
    * (PLAN-031). The Conductor passes a `host` origin: a declarative DAG that ran to completion is
@@ -881,7 +883,14 @@ class ActiveRun {
   /** Send to the orchestrator, failing the run (rather than hanging in `verifying`) if the send rejects. */
   private async sendToOrchestrator(orchestrator: string, message: string): Promise<void> {
     try {
-      await this.deps.host.sendMessage(orchestrator, message);
+      // A setup failure resolves the send (no-throw contract), so the rejection
+      // below no longer covers it; read the outcome when the host reports one.
+      if (this.deps.host.sendMessageWithOutcome) {
+        const outcome = await this.deps.host.sendMessageWithOutcome(orchestrator, message);
+        if (!outcome.ok) throw new Error(outcome.error);
+      } else {
+        await this.deps.host.sendMessage(orchestrator, message);
+      }
     } catch {
       // The verdict will never arrive — detach the listener and settle as failed instead of hanging.
       this.verdictOff?.();

@@ -198,11 +198,24 @@ interface PageCallbackDeliverySeam {
   onDurabilityResolved: (durable: boolean) => void
 }
 
-/** What `sendMessage` actually accepts: the wire shape plus the internal seam. */
-type SendMessageInternalOptions = SendMessageOptions & { pageCallback?: PageCallbackDeliverySeam }
+/**
+ * Internal: told when this send's turn ends in an error (setup failure or a
+ * chat error), the same moment the `error` event is emitted. Exists because a
+ * setup failure resolves `sendMessage` rather than rejecting it (upstream's
+ * no-throw contract), so a caller that inferred success from the resolve
+ * recorded failed runs as clean. Use {@link SessionManager.sendMessageWithOutcome}
+ * rather than setting this directly.
+ */
+type SendFailureSeam = { onTurnFailed?: (error: string) => void }
+
+/** What `sendMessage` actually accepts: the wire shape plus the internal seams. */
+type SendMessageInternalOptions = SendMessageOptions & { pageCallback?: PageCallbackDeliverySeam } & SendFailureSeam
+
+/** Outcome of {@link SessionManager.sendMessageWithOutcome}. */
+export type SendMessageOutcome = { ok: true } | { ok: false; error: string }
 
 /**
- * Drop the internal seam before options are stored or replayed.
+ * Drop the internal seams before options are stored or replayed.
  *
  * Assignability alone would not protect this: `SendMessageInternalOptions`
  * extends `SendMessageOptions`, so TypeScript accepts it wherever the wire
@@ -210,8 +223,8 @@ type SendMessageInternalOptions = SendMessageOptions & { pageCallback?: PageCall
  * to be an action, not a type.
  */
 function toPersistableSendOptions(options?: SendMessageInternalOptions): SendMessageOptions | undefined {
-  if (!options || !('pageCallback' in options)) return options
-  const { pageCallback: _internal, ...wire } = options
+  if (!options || (!('pageCallback' in options) && !('onTurnFailed' in options))) return options
+  const { pageCallback: _internal, onTurnFailed: _failure, ...wire } = options
   return wire
 }
 import {
@@ -8681,6 +8694,33 @@ export class SessionManager implements ISessionManager {
    * the announcement stops mattering as soon as a stronger signal exists.
    * Deleting twice is a no-op.
    */
+  /**
+   * `sendMessage` for callers that record the run's result (automations, webhook
+   * actions). A setup failure (backend never starts) or a chat error resolves
+   * `sendMessage` with an `error` event rather than rejecting, so resolving says
+   * nothing about success. This returns `{ ok: false }` for that case and for a
+   * rejection, so every recording caller learns of the failure the same way.
+   * A send queued behind a running turn returns `{ ok: true }`: it was admitted.
+   */
+  async sendMessageWithOutcome(
+    sessionId: string,
+    message: string,
+    attachments?: FileAttachment[],
+    storedAttachments?: StoredAttachment[],
+    options?: SendMessageOptions,
+  ): Promise<SendMessageOutcome> {
+    let failure: string | undefined
+    try {
+      await this.sendMessage(sessionId, message, attachments, storedAttachments, {
+        ...options,
+        onTurnFailed: (error) => { failure ??= error },
+      })
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    return failure === undefined ? { ok: true } : { ok: false, error: failure }
+  }
+
   async sendMessage(
     sessionId: string,
     message: string,
@@ -9864,6 +9904,13 @@ export class SessionManager implements ISessionManager {
           sessionId,
           error: error instanceof Error ? error.message : 'Unknown error'
         }, managed.workspace.id)
+        // The send resolves rather than rejects on this path; tell a caller that
+        // asked (sendMessageWithOutcome) so it cannot record the run as clean.
+        try {
+          options?.onTurnFailed?.(error instanceof Error ? error.message : String(error))
+        } catch (hookError) {
+          sessionLog.warn('sendMessage: onTurnFailed hook threw', hookError)
+        }
         // Handle error via centralized handler
         this.onProcessingStopped(sessionId, 'error')
       }
@@ -13314,7 +13361,11 @@ export class SessionManager implements ISessionManager {
     }
 
     if (action.type === 'send-message') {
-      await this.sendMessage(sessionId, action.message ?? '')
+      const outcome = await this.sendMessageWithOutcome(sessionId, action.message ?? '')
+      if (!outcome.ok) {
+        await this.appendSessionActionHistory(workspaceRootPath, action, sessionActionOutcome.error(outcome.error), false, { sessionId })
+        return
+      }
       await this.appendSessionActionHistory(workspaceRootPath, action, sessionActionOutcome.sendMessage, true, { sessionId })
       return
     }
@@ -13771,7 +13822,7 @@ export class SessionManager implements ISessionManager {
       return { sessionId: session.id }
     }
 
-    await this.sendMessage(session.id, prompt, undefined, undefined, {
+    const sendOutcome = await this.sendMessageWithOutcome(session.id, prompt, undefined, undefined, {
       skillSlugs: resolved?.skillSlugs,
     })
 
@@ -13793,6 +13844,9 @@ export class SessionManager implements ISessionManager {
       await this.ensureMessagesLoaded(completed)
       errorCount = completed.messages.filter((m) => m.role === 'error').length
     }
+    // A turn that failed without writing an error-role message (setup failure
+    // under the no-throw contract) still counts as one error.
+    if (!sendOutcome.ok && errorCount === 0) errorCount = 1
 
     return { sessionId: session.id, errorCount }
   }

@@ -75,6 +75,13 @@ export interface WebhookSessionManager {
   setSessionLabels(sessionId: string, labels: string[], cause?: AutomationCause): void
   sendMessage(sessionId: string, message: string): Promise<void>
   /**
+   * `sendMessage` that reports a turn which failed without rejecting (a backend
+   * that never starts resolves the send with an `error` event). The real
+   * SessionManager always provides it; it is optional only so narrow test fakes
+   * that never fail need not implement it. When present it is the one used.
+   */
+  sendMessageWithOutcome?(sessionId: string, message: string): Promise<{ ok: true } | { ok: false; error: string }>
+  /**
    * fork(PLAN-030 Phase 3). One method rather than the three setters it wraps
    * (`updateWorkingDirectory` / `setSessionSources` / `setSessionPermissionMode`): the
    * escalation guard and the apply order are part of what "apply a profile" means, and
@@ -216,7 +223,15 @@ export function createDesktopWebhookExecutors(sm: WebhookSessionManager): Webhoo
       if (action.type === 'send-message') {
         // Embedded host CAN inject into the live desktop session (unlike standalone).
         const message = action.message ?? ''
-        await sm.sendMessage(sessionId, message)
+        // A resolved send is not a delivered one: under the no-throw setup
+        // contract a backend that never starts resolves with an `error` event.
+        const outcome = sm.sendMessageWithOutcome
+          ? await sm.sendMessageWithOutcome(sessionId, message)
+          : (await sm.sendMessage(sessionId, message), { ok: true as const })
+        if (!outcome.ok) {
+          await safeAppendHistory(rootPath, sessionActionHistoryEntry(action, sessionActionOutcome.error(outcome.error), false, { sessionId }))
+          return { ok: false, error: outcome.error }
+        }
         await safeAppendHistory(rootPath, sessionActionHistoryEntry(action, sessionActionOutcome.sendMessage, true, { sessionId }))
         return { ok: true, sessionId }
       }
