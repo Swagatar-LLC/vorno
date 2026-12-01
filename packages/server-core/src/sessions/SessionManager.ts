@@ -235,7 +235,7 @@ import {
   mayCloseSession,
   describeOrigin,
 } from '@craft-agent/shared/statuses'
-import { AutomationSystem, createPromptHistoryEntry, createOutcomeHistoryEntry, appendAutomationHistoryEntry, runOnFailureActions, checkStatusAction, checkContextAction, sessionActionOutcome, resolveWorkspaceSessionTarget, type WorkspaceSessionLookup, type AutomationSystemMetadataSnapshot, type PendingPrompt } from '@craft-agent/shared/automations'
+import { AutomationSystem, createPromptHistoryEntry, createOutcomeHistoryEntry, appendAutomationHistoryEntry, runOnFailureActions, checkStatusAction, checkContextAction, sessionActionOutcome, resolveLoadedWorkspaceSessionTarget, type WorkspaceSessionLookup, type AutomationSystemMetadataSnapshot, type PendingPrompt } from '@craft-agent/shared/automations'
 import type { PromptAction as AutomationPromptAction, PendingSessionAction, AutomationCause, SessionActionSkip, ContextActionRejection } from '@craft-agent/shared/automations'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, buildRuntimeEnvelope, filterAttachmentsForModelInput } from './runtime-config'
 import { evaluateSemanticLabelsForMessage } from '../decisions/semantic-labels'
@@ -2536,6 +2536,23 @@ export class SessionManager implements ISessionManager {
     return this.sessionsGate.wait()
   }
 
+  /** Set when initialize() starts; the background session load follows it. */
+  private sessionsLoadStarted = false
+
+  /**
+   * For lookups that read the session map by id (webhook and app-event session
+   * actions, Page callbacks, sends to an existing session). Waits for the
+   * background startup load when one is in progress, so a session that exists
+   * on disk is not reported as not found in the window after initialize()
+   * returns. Resolves at once when no load was ever started (an instance that
+   * was never initialized) and never rejects: a failed load leaves the lookup
+   * to answer from whatever the map holds, as before.
+   */
+  whenSessionsLoaded(): Promise<void> {
+    if (!this.sessionsLoadStarted) return Promise.resolve()
+    return this.sessionsGate.wait().catch(() => {})
+  }
+
   /**
    * Install the automation→topic binder. Wired by the messaging-gateway
    * bootstrap so SessionManager doesn't need to import the messaging
@@ -3491,6 +3508,9 @@ export class SessionManager implements ISessionManager {
   }
 
   async initialize(): Promise<void> {
+    // From here a session load is pending until sessionsGate settles (ready, or
+    // failed on a fast-path error), so by-id lookups wait for it.
+    this.sessionsLoadStarted = true
     // Large tool results (decision model, toggle `largeResults`): the process-wide gate asks
     // whether a summary is needed before the summarization call; it no-ops while the toggle is off.
     setLargeResultFilter(buildLargeResultFilter({ log: (line) => sessionLog.info(line) }))
@@ -8698,8 +8718,9 @@ export class SessionManager implements ISessionManager {
    * `sendMessage` for callers that record the run's result (automations, webhook
    * actions). A setup failure (backend never starts) or a chat error resolves
    * `sendMessage` with an `error` event rather than rejecting, so resolving says
-   * nothing about success. This returns `{ ok: false }` for that case and for a
-   * rejection, so every recording caller learns of the failure the same way.
+   * nothing about success. This returns `{ ok: false }` for that case. A
+   * rejection still propagates unchanged, so callers that already handle a
+   * thrown send (and their tests) keep doing so.
    * A send queued behind a running turn returns `{ ok: true }`: it was admitted.
    */
   async sendMessageWithOutcome(
@@ -8710,14 +8731,10 @@ export class SessionManager implements ISessionManager {
     options?: SendMessageOptions,
   ): Promise<SendMessageOutcome> {
     let failure: string | undefined
-    try {
-      await this.sendMessage(sessionId, message, attachments, storedAttachments, {
-        ...options,
-        onTurnFailed: (error) => { failure ??= error },
-      })
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
+    await this.sendMessage(sessionId, message, attachments, storedAttachments, {
+      ...options,
+      onTurnFailed: (error) => { failure ??= error },
+    })
     return failure === undefined ? { ok: true } : { ok: false, error: failure }
   }
 
@@ -8741,6 +8758,10 @@ export class SessionManager implements ISessionManager {
      */
     admission?: SendAdmission,
   ): Promise<void> {
+    // A send to a session the background startup load has not ingested yet
+    // (craft-agents#1113) waits for it rather than throwing not found. Only
+    // when the id is missing, so ordinary sends keep their same-tick ordering.
+    if (!this.sessions.has(sessionId)) await this.whenSessionsLoaded()
     const announces = options?.pageCallback === undefined
     if (announces) this.announceOrdinarySend(sessionId)
     try {
@@ -11269,6 +11290,7 @@ export class SessionManager implements ISessionManager {
         .filter((m) => m.workspace.id === workspaceId)
         .sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))
         .map((m) => ({ id: m.id, labels: m.labels })),
+    whenSessionsLoaded: () => this.whenSessionsLoaded(),
   }
 
   async tryDeliverPageCallback(
@@ -11276,6 +11298,9 @@ export class SessionManager implements ISessionManager {
     message: string,
     options: { workspaceId: string; signal?: AbortSignal; onCommitted?: () => void },
   ): Promise<{ ok: true; durable: boolean } | { ok: false; code: PageCallbackRefusalCode }> {
+    // Background startup load (craft-agents#1113): a session that exists on
+    // disk may not be in the map yet. Only waits while that load is pending.
+    if (!this.sessions.has(sessionId)) await this.whenSessionsLoaded()
     const managed = this.sessions.get(sessionId)
     // Workspace containment is re-proven here, against live state, however the
     // caller resolved the target earlier.
@@ -13322,7 +13347,7 @@ export class SessionManager implements ISessionManager {
     // in another. One resolver now, shared with the desktop webhook executor and
     // Page callbacks, and containment is a property of the lookup rather than a
     // check each caller has to remember.
-    const sessionId = resolveWorkspaceSessionTarget(this.sessionTargetLookup, workspaceId, action.target)
+    const sessionId = await resolveLoadedWorkspaceSessionTarget(this.sessionTargetLookup, workspaceId, action.target)
     if (!sessionId) {
       await this.appendSessionActionHistory(workspaceRootPath, action, sessionActionOutcome.targetNotFound, false, {
         target: action.target,

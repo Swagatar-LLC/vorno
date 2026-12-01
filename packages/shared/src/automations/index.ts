@@ -192,6 +192,7 @@ export { sessionActionOutcome } from './session-action-outcome.ts';
 // webhook executor and Page session callbacks
 export {
   resolveWorkspaceSessionTarget,
+  resolveLoadedWorkspaceSessionTarget,
   type WorkspaceSessionLookup,
   type WorkspaceSessionSummary,
 } from './session-target.ts';

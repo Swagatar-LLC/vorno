@@ -495,8 +495,8 @@ export function registerPagesHandlers(server: RpcServer, deps: HandlerDeps): voi
     action: import('@craft-agent/core').PageActionDescriptor,
   ): Promise<{ id: string; name: string } | undefined> {
     if (action.kind !== 'session') return undefined
-    const { resolveWorkspaceSessionTarget } = await import('@craft-agent/shared/automations')
-    const resolved = resolveWorkspaceSessionTarget(deps.sessionManager, workspaceId, { id: action.sessionId })
+    const { resolveLoadedWorkspaceSessionTarget } = await import('@craft-agent/shared/automations')
+    const resolved = await resolveLoadedWorkspaceSessionTarget(deps.sessionManager, workspaceId, { id: action.sessionId })
     if (!resolved) throw new Error(PAGE_GRANT_SESSION_TARGET_ERROR)
     const session = deps.sessionManager.getSessions(workspaceId).find((candidate) => candidate.id === resolved)
     if (!session) throw new Error(PAGE_GRANT_SESSION_TARGET_ERROR)
