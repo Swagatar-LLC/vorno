@@ -31,7 +31,7 @@
  */
 
 import { describeOrigin, pageOrigin } from '@craft-agent/shared/statuses'
-import { resolveWorkspaceSessionTarget, type WorkspaceSessionLookup } from '@craft-agent/shared/automations'
+import { resolveLoadedWorkspaceSessionTarget, type WorkspaceSessionLookup } from '@craft-agent/shared/automations'
 import { isSessionFinished } from '../sessions/page-callback-guards'
 import type { PageSessionRefusalCode } from '@craft-agent/shared/pages'
 import { i18n } from '@craft-agent/shared/i18n'
@@ -155,7 +155,7 @@ export function createPagesSessionExecutor(deps: PagesSessionExecutorDeps) {
     // this workspace's own session list, so a pinned id naming another
     // workspace's session simply is not found. A caller learns nothing about
     // which of the two happened.
-    const resolvedId = resolveWorkspaceSessionTarget(
+    const resolvedId = await resolveLoadedWorkspaceSessionTarget(
       deps.sessionManager,
       deps.workspaceId,
       { id: invocation.sessionId },

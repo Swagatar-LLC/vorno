@@ -20,7 +20,10 @@ import type { AgentEvent } from '@craft-agent/core/types';
 import type { FileAttachment } from '../utils/files.ts';
 import { expandPath } from '../utils/paths.ts';
 import { buildTransferredSessionContext } from './conversation-summary.ts';
+import { createdPrUrl } from '../pr-watch/rules.ts';
+import { getSessionScopedToolCallbacks } from './session-scoped-tool-callback-registry.ts';
 import type { ThinkingLevel } from './thinking-levels.ts';
+import type { AgentProfile } from '@craft-agent/session-tools-core';
 import { DEFAULT_THINKING_LEVEL, normalizeThinkingLevel } from './thinking-levels.ts';
 import type { PermissionMode } from './mode-manager.ts';
 import type { LoadedSource } from '../sources/types.ts';
@@ -56,6 +59,7 @@ import type { Workspace } from '../config/storage.ts';
 // Core modules
 import { PermissionManager } from './core/permission-manager.ts';
 import type { GuardedModeCheck } from './core/guarded-mode.ts';
+import type { SubagentModelPicker } from './core/subagent-model.ts';
 import { SourceManager } from './core/source-manager.ts';
 import { PromptBuilder } from './core/prompt-builder.ts';
 import { PathProcessor } from './core/path-processor.ts';
@@ -110,6 +114,10 @@ export interface SpawnSessionRequest {
   workingDirectory?: string;
   /** Workspace project id to bind the spawned session to */
   projectId?: string;
+  /** Overrides the inherited Coding mode */
+  codingMode?: boolean;
+  /** Existing git worktree to work in; implies Coding mode */
+  worktreePath?: string;
   attachments?: Array<{ path: string; name?: string }>;
 }
 
@@ -119,6 +127,8 @@ export interface SpawnSessionResult {
   status: 'started';
   connection?: string;
   model?: string;
+  workingDirectory?: string;
+  codingMode?: boolean;
 }
 
 export interface SpawnSessionHelpResult {
@@ -147,6 +157,9 @@ export const MINI_AGENT_TOOLS = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash'
 
 /** MCP servers for mini agents - minimal set (docs tools are now bundled in session) */
 export const MINI_AGENT_MCP_KEYS = ['session'] as const;
+
+/** How long the post-tool hook waits to pin a PR after `gh pr create` (it verifies the PR on GitHub). */
+const PIN_CREATED_PR_TIMEOUT_MS = 8_000;
 
 // ============================================================
 // BaseAgent Abstract Class
@@ -192,6 +205,7 @@ export abstract class BaseAgent implements AgentBackend {
   protected _model: string;
   protected _thinkingLevel: ThinkingLevel;
   protected _fastMode: boolean;
+  protected _agentProfile: AgentProfile;
 
   // ============================================================
   // Core Modules (protected for subclass access)
@@ -291,6 +305,8 @@ export abstract class BaseAgent implements AgentBackend {
   onPermissionRequest: PermissionCallback | null = null;
   /** Guarded-mode risk check (decision model): may turn an allowed call into a prompt, never the reverse. */
   guardedModeCheck: GuardedModeCheck | null = null;
+  /** Subagent model choice (decision model, Claude only): picks a cheaper model for an Agent call. */
+  subagentModelPicker: SubagentModelPicker | null = null;
   onPlanSubmitted: PlanCallback | null = null;
   onAuthRequest: AuthCallback | null = null;
   onSourceChange: SourceChangeCallback | null = null;
@@ -315,6 +331,7 @@ export abstract class BaseAgent implements AgentBackend {
     this._model = config.model || defaultModel;
     this._thinkingLevel = normalizeThinkingLevel(config.thinkingLevel) ?? DEFAULT_THINKING_LEVEL;
     this._fastMode = config.fastMode ?? false;
+    this._agentProfile = config.agentProfile ?? 'default';
 
     // Initialize core modules
     // PermissionManager: handles permission evaluation, mode management, and command whitelisting
@@ -329,6 +346,7 @@ export abstract class BaseAgent implements AgentBackend {
     // SourceManager: tracks active/inactive sources and formats state for context injection
     this.sourceManager = new SourceManager({
       onDebug: (msg) => this.debug(msg),
+      getSourceFeatures: (slug) => this.config.mcpPool?.getSourceFeatures(slug),
     });
 
     // PromptBuilder: builds context blocks for user messages
@@ -338,6 +356,7 @@ export abstract class BaseAgent implements AgentBackend {
       debugMode: config.debugMode,
       systemPromptPreset: config.systemPromptPreset,
       isHeadless: config.isHeadless,
+      agentProfile: config.agentProfile,
     });
 
     // PathProcessor: expands ~ and normalizes paths
@@ -582,12 +601,13 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
-   * Fire an automation agent event (from automations.json) via AutomationSystem.
+   * Report an agent event (PreToolUse, Stop, …) to the AutomationSystem, which
+   * only matches it: agent events don't run automation actions (#1117).
    * Catches all errors — automations must never break the agent flow.
    *
-   * Non-Claude backends call this directly. ClaudeAgent uses SDK's buildSdkHooks() instead.
+   * Non-Claude backends call this directly; ClaudeAgent would use buildSdkHooks().
    *
-   * @param signal - Optional AbortSignal for cancelling automation execution on abort
+   * @param signal - Optional AbortSignal, passed through to executeAgentEvent
    */
   protected async emitAutomationEvent(event: AutomationAgentEvent, input: SdkAutomationInput, signal?: AbortSignal): Promise<void> {
     try {
@@ -625,6 +645,45 @@ export abstract class BaseAgent implements AgentBackend {
   setFastMode(enabled: boolean): void {
     this._fastMode = enabled;
     this.debug(`Fast mode set to: ${enabled}`);
+  }
+
+  getAgentProfile(): AgentProfile {
+    return this._agentProfile;
+  }
+
+  setAgentProfile(profile: AgentProfile): void {
+    this._agentProfile = profile;
+    this.promptBuilder.setAgentProfile(profile);
+    this.debug(`Agent profile set to: ${profile}`);
+  }
+
+  /**
+   * Post-tool hook, Coding mode: a Bash `gh pr create` pins the PR it printed to this session's PR
+   * carousel through the same verified path as pr_bind, unless it is the folder's own branch PR
+   * (shown anyway). PRs opened from another branch or worktree would otherwise never appear.
+   * Returns a note for the model when it pinned one (Claude passes it on as `additionalContext`).
+   * Never throws; bounded by PIN_CREATED_PR_TIMEOUT_MS, since Claude awaits it before its next step.
+   */
+  protected async pinCreatedPr(command: unknown, output: string): Promise<string | null> {
+    if (this._agentProfile !== 'coding' || typeof command !== 'string') return null;
+    const url = createdPrUrl(command, output);
+    const prWatch = url ? getSessionScopedToolCallbacks(this._sessionId)?.prWatch : undefined;
+    if (!url || !prWatch) return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        prWatch.bind({ ref: url, skipBranchPr: true }),
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), PIN_CREATED_PR_TIMEOUT_MS); }),
+      ]);
+      if (!result?.ok || result.skipped) return null;
+      this.debug(`[pr-watch] pinned ${url} after gh pr create`);
+      return `The PR you just opened (${url}) is now pinned to this session's PR carousel; there is no need to call pr_bind.`;
+    } catch (error) {
+      this.debug(`[pr-watch] could not pin ${url}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // ============================================================
@@ -1179,12 +1238,15 @@ ${formattedMessages}
     // turn runs, and inventing a richer query would mean guessing.
     const memoryContext = await this.loadSessionMemoryContext(cleanMessage);
 
-    // Prepend read directive to the message so the model reads SKILL.md first.
+    // Prepend read directive to the message so the model reads SKILL.md first. Host context goes
+    // around it after mention parsing (session context before, this turn's guidance last), so it
+    // can never register a skill or source.
     const directive = this.formatSkillDirective(skillPaths);
     const messageParts = [
       memoryContext,
       branchSeedContext,
       transferredSessionContext,
+      options?.sessionContext,
       directive,
       cleanMessage,
       options?.turnContext,
@@ -1195,6 +1257,7 @@ ${formattedMessages}
     // has skill paths stripped but otherwise matches what the user typed — exactly
     // what we want to resend when an activation forces a turn restart.
     this.setCurrentTurnUserMessage(cleanMessage);
+    if (options?.sessionContext) options.onSessionContextDelivered?.();
     try {
       yield* this.chatImpl(effectiveMessage, attachments, options);
     } finally {
@@ -1368,6 +1431,10 @@ ${formattedMessages}
         ? expandPath(input.workingDirectory)
         : undefined,
       projectId: input.projectId as string | undefined,
+      codingMode: typeof input.codingMode === 'boolean' ? input.codingMode : undefined,
+      worktreePath: typeof input.worktreePath === 'string' && input.worktreePath
+        ? expandPath(input.worktreePath)
+        : undefined,
       attachments: input.attachments as SpawnSessionRequest['attachments'],
     };
 

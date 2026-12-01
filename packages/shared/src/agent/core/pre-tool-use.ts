@@ -663,7 +663,8 @@ export interface PermissionManagerLike {
  */
 export interface PrerequisiteManagerLike {
   checkPrerequisites(toolName: string): PrerequisiteCheckResult;
-  trackBashSkillRead(input: Record<string, unknown>): boolean;
+  /** Bash's check: files the command prints (cat, head, sed -n …) count as read. */
+  checkBashPrerequisites(command: string): PrerequisiteCheckResult;
 }
 
 /** Built-in MCP servers that are always available (not user sources) */
@@ -671,6 +672,17 @@ const BUILT_IN_MCP_SERVERS = new Set(['session']);
 
 /** File write tools that require permission in ask mode */
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+/**
+ * Claude Code tools that prompt in Ask mode by name (description shown in the prompt). Explore
+ * blocks them too. Keep in step with core/__tests__/claude-tool-classification.test.ts, which fails
+ * when the installed SDK knows a tool that has no classification.
+ */
+const ASK_PROMPT_TOOLS = new Map<string, string>([
+  ['SendMessage', 'SendMessage: send a message to another Claude session'],
+  ['Workflow', 'Workflow: run agents that can work in git worktrees'],
+  ['OfferChromeSetup', 'OfferChromeSetup: connect your own Chrome browser to the agent'],
+]);
 
 /**
  * Centralized PreToolUse pipeline.
@@ -780,14 +792,13 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // 3. PREREQUISITE CHECK (guide.md before source tools)
   // ============================================================
   if (prerequisiteManager) {
-    // Allow Bash through if it's reading a pending skill file (clears the prerequisite)
-    if (toolName === 'Bash' && prerequisiteManager.trackBashSkillRead(input)) {
-      // Prerequisite cleared — fall through to remaining pipeline steps
-    } else {
-      const prereqResult = prerequisiteManager.checkPrerequisites(toolName);
-      if (!prereqResult.allowed) {
-        return { type: 'block', reason: prereqResult.blockReason!, source: 'prerequisite' };
-      }
+    // A shell read of a guide or skill file (cat, head, sed -n) counts like the Read tool.
+    // Pi's `bash` tool arrives here as "Bash" too (PI_TOOL_NAME_MAP).
+    const prereqResult = toolName === 'Bash'
+      ? prerequisiteManager.checkBashPrerequisites(typeof input.command === 'string' ? input.command : '')
+      : prerequisiteManager.checkPrerequisites(toolName);
+    if (!prereqResult.allowed) {
+      return { type: 'block', reason: prereqResult.blockReason!, source: 'prerequisite' };
     }
   }
 
@@ -1062,6 +1073,35 @@ export function shouldPromptInAskMode(
       description: `${toolName}: ${filePath}`,
       command: filePath,
       remember: rememberKey ? { kind: 'command', key: rememberKey } : undefined,
+    };
+  }
+
+  // --- Monitor: runs its `command` in a shell as Bash does (a WebSocket watch only reads) ---
+  if (toolName === 'Monitor') {
+    if (input.command === undefined) return null;
+    return shouldPromptInAskMode('Bash', { command: input.command }, permissionManager, permissionsContext, plansFolderPath, onDebug);
+  }
+
+  // --- Claude Code tools Explore blocks by name: they send, spawn or connect outside Vorno's checks ---
+  if (ASK_PROMPT_TOOLS.has(toolName)) {
+    if (permissionManager.isCommandWhitelisted(toolName)) {
+      onDebug?.(`Auto-allowing "${toolName}" (previously approved)`);
+      return null;
+    }
+    return {
+      promptType: 'mcp_mutation',
+      description: ASK_PROMPT_TOOLS.get(toolName)!,
+      command: toolName,
+      remember: { kind: 'command', key: toolName },
+    };
+  }
+
+  // --- Agent/Task with isolation: a git worktree or remote environment Vorno does not see into ---
+  if ((toolName === 'Agent' || toolName === 'Task') && input.isolation) {
+    return {
+      promptType: 'mcp_mutation',
+      description: `${toolName} with isolation: ${String(input.isolation)}`,
+      command: toolName,
     };
   }
 

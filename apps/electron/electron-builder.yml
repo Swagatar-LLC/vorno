@@ -116,6 +116,8 @@ mac:
     # NSCalendarsUsageDescription is kept for older systems.
     NSCalendarsFullAccessUsageDescription: "Vorno reads and edits your calendar events when you ask an agent to check your schedule or create, update, or delete events."
     NSCalendarsUsageDescription: "Vorno reads and edits your calendar events when you ask an agent to check your schedule or create, update, or delete events."
+  # Apple Silicon only: release.yml dropped Intel builds. build-dmg.sh passes `--${ARCH}`, which
+  # overrides this list, so `dist:mac:x64` still builds an Intel app by hand.
   target:
     # macOS arm64 only — upstream discontinued Intel at v0.10.1 (ADR-0009).
     - target: dmg
@@ -144,6 +146,20 @@ mac:
     # WhatsApp worker subprocess (self-contained; Baileys bundled in).
     - from: ../../packages/messaging-whatsapp-worker/dist/worker.cjs
       to: messaging-whatsapp-worker/worker.cjs
+    # Crafty (spike): selection-hook, loaded by dist/crafty-native.cjs, plus node-gyp-build, which
+    # finds its prebuilt N-API binary. Declared in the root package.json, like ripgrep: as an app
+    # dependency, @electron/rebuild compiles it from source (it doesn't recognise the prebuild's
+    # file name). The build (scripts/electron-build-main.ts buildCraftyNative) fails if the root
+    # node_modules lacks either. macOS only, and only the target arch's prebuild.
+    - from: ../../node_modules/selection-hook
+      to: app/node_modules/selection-hook
+      filter:
+        - package.json
+        - index.js
+        - LICENSE
+        - prebuilds/darwin-${arch}/**
+    - from: ../../node_modules/node-gyp-build
+      to: app/node_modules/node-gyp-build
   # Exclude binaries for other platforms
   files:
     - "!**/resources/bin/win32-*/**"

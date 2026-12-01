@@ -25,9 +25,16 @@ export const RPC_CHANNELS = {
     CREATE: 'sessions:create',
     DELETE: 'sessions:delete',
     GET_MESSAGES: 'sessions:getMessages',
+    // One session's metadata, without its messages
+    GET_METADATA: 'sessions:getMetadata',
+    // One completion outside any session (Crafty's Rewrite and Translate)
+    RUN_UTILITY_COMPLETION: 'sessions:runUtilityCompletion',
     SEND_MESSAGE: 'sessions:sendMessage',
     CANCEL: 'sessions:cancel',
+    // Legacy name of STOP_BACKGROUND_TASK for shells (older clients); same handler.
     KILL_SHELL: 'sessions:killShell',
+    GET_BACKGROUND_TASK_OUTPUT: 'sessions:getBackgroundTaskOutput',
+    STOP_BACKGROUND_TASK: 'sessions:stopBackgroundTask',
     RESPOND_TO_PERMISSION: 'sessions:respondToPermission',
     RESPOND_TO_CREDENTIAL: 'sessions:respondToCredential',
     COMMAND: 'sessions:command',
@@ -58,8 +65,6 @@ export const RPC_CHANNELS = {
     ABORT: 'transfer:abort',
   },
   tasks: {
-    // Legacy: background-task output (disabled-feature remnant). Kept for back-compat; retire later.
-    GET_OUTPUT: 'tasks:getOutput',
     // Conductor — the Tasks DAG runner.
     VALIDATE: 'tasks:validate',
     CREATE: 'tasks:create',
@@ -223,6 +228,10 @@ export const RPC_CHANNELS = {
     TEST_LLM_CONNECTION_SETUP: 'settings:testLlmConnectionSetup',
     GET_DEFAULT_THINKING_LEVEL: 'settings:getDefaultThinkingLevel',
     SET_DEFAULT_THINKING_LEVEL: 'settings:setDefaultThinkingLevel',
+    GET_AUTO_COMPACT_WINDOW: 'settings:getAutoCompactWindow',
+    SET_AUTO_COMPACT_WINDOW: 'settings:setAutoCompactWindow',
+    GET_SUBAGENT_MODEL: 'settings:getSubagentModel',
+    SET_SUBAGENT_MODEL: 'settings:setSubagentModel',
     GET_NETWORK_PROXY: 'settings:getNetworkProxy',
     SET_NETWORK_PROXY: 'settings:setNetworkProxy',
     GET_SERVER_CONFIG: 'settings:getServerConfig',
@@ -261,6 +270,7 @@ export const RPC_CHANNELS = {
     START: 'oauth:start',
     COMPLETE: 'oauth:complete',
     CANCEL: 'oauth:cancel',
+    STATUS: 'oauth:status',
     REVOKE: 'oauth:revoke',
   },
   workspace: {
@@ -422,6 +432,28 @@ export const RPC_CHANNELS = {
   },
   git: {
     GET_BRANCH: 'git:getBranch',
+    /** Coding mode's worktree picker: local repos + `gh repo list` (see protocol/git-repos.ts) */
+    LIST_REPOS: 'git:listRepos',
+    /** Creates a worktree (cloning first for a GitHub-only repo) for a new Coding session */
+    CREATE_WORKTREE: 'git:createWorktree',
+  },
+  /** Coding mode PR watcher (chat header PR chip): see protocol/pr-watch.ts */
+  prWatch: {
+    SUBSCRIBE: 'prWatch:subscribe',
+    UNSUBSCRIBE: 'prWatch:unsubscribe',
+    REFRESH: 'prWatch:refresh',
+    /** Card details for one carousel entry: (sessionId, prId) */
+    GET_DETAILS: 'prWatch:getDetails',
+    /** Pin a PR to the session by URL or number (verifies before persisting) */
+    BIND: 'prWatch:bind',
+    /** Remove a pinned PR from the session */
+    UNBIND: 'prWatch:unbind',
+    /** Enable/disable GitHub auto-merge for one of the session's PRs */
+    SET_AUTO_MERGE: 'prWatch:setAutoMerge',
+    /** Turn auto-fix (the card's Fix toggle) on/off for one of the session's PRs: (sessionId, prId, enabled) */
+    SET_AUTO_FIX: 'prWatch:setAutoFix',
+    /** Server → client push: (sessionId, PrWatchSessionState) */
+    CHANGED: 'prWatch:changed',
   },
   gitbash: {
     CHECK: 'gitbash:check',
@@ -500,6 +532,7 @@ export const RPC_CHANNELS = {
     PUBLISH: 'pages:publish',
     SET_PUBLICATION_PASSWORD: 'pages:setPublicationPassword',
     UNPUBLISH: 'pages:unpublish',
+    PUBLISH_CLAUDE_ARTIFACT: 'pages:publishClaudeArtifact',
     GET_THUMBNAIL: 'pages:getThumbnail',
     REGENERATE_THUMBNAIL: 'pages:regenerateThumbnail',
     CHANGED: 'pages:changed',

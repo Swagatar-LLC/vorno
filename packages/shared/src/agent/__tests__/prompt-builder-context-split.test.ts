@@ -41,13 +41,20 @@ describe('PromptBuilder volatile/stable context split (issue #862)', () => {
     // builds milliseconds apart differ and the byte-identity claim flakes.
     setSystemTime(new Date('2026-03-02T10:00:00.000Z'))
     cleanupModeState(SESSION_ID)
-    const builder = makeBuilder()
-    const composed = [
-      ...builder.buildVolatileContextParts(OPTS, SOURCE_BLOCK),
-      ...builder.buildStableContextParts(),
-    ]
-    const combined = builder.buildContextParts(OPTS, SOURCE_BLOCK)
-    expect(combined).toEqual(composed)
+    // The date/time block carries a millisecond ISO stamp; freeze the clock so the
+    // two builds compare equal instead of flaking when they straddle a millisecond.
+    setSystemTime(new Date('2026-03-02T10:00:00.000Z'))
+    try {
+      const builder = makeBuilder()
+      const composed = [
+        ...builder.buildVolatileContextParts(OPTS, SOURCE_BLOCK),
+        ...builder.buildStableContextParts(),
+      ]
+      const combined = builder.buildContextParts(OPTS, SOURCE_BLOCK)
+      expect(combined).toEqual(composed)
+    } finally {
+      setSystemTime()
+    }
   })
 
   it('routes session_state + sources to volatile and workspace capabilities to stable', () => {

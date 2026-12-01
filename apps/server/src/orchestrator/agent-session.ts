@@ -117,7 +117,9 @@ export class AgentSession {
 
     const agentConfig: CraftAgentConfig = {
       workspace: this.config.workspace,
-      model: this.config.model || config?.model || DEFAULT_MODEL,
+      model: this.config.model
+        || config?.llmConnections?.find(c => c.slug === config.defaultLlmConnection)?.defaultModel
+        || DEFAULT_MODEL,
       thinkingLevel: this.config.thinkingLevel,
       isHeadless: this.config.isHeadless ?? true,
       systemPromptPreset: this.config.systemPromptPreset,
@@ -162,7 +164,7 @@ export class AgentSession {
       }
 
       if (policy === 'allow-safe') {
-        const baseCommand = request.command.trim().split(/\s+/)[0] || '';
+        const baseCommand = (request.command ?? '').trim().split(/\s+/)[0] || '';
         const allowed = SAFE_COMMANDS.has(baseCommand);
         this.log(`Safe check: ${baseCommand} allowed=${allowed}`);
         this.agent!.respondToPermission(request.requestId, allowed, false);

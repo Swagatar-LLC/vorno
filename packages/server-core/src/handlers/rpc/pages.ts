@@ -28,6 +28,8 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.pages.PUBLISH,
   RPC_CHANNELS.pages.SET_PUBLICATION_PASSWORD,
   RPC_CHANNELS.pages.UNPUBLISH,
+  // PUBLISH_CLAUDE_ARTIFACT is deliberately not handled (factory-v0162 P2): the channel stays in
+  // the protocol for wire compatibility, and a call gets CHANNEL_NOT_FOUND from the transport.
   RPC_CHANNELS.pages.GET_THUMBNAIL,
   RPC_CHANNELS.pages.REGENERATE_THUMBNAIL,
 ] as const
@@ -493,8 +495,8 @@ export function registerPagesHandlers(server: RpcServer, deps: HandlerDeps): voi
     action: import('@craft-agent/core').PageActionDescriptor,
   ): Promise<{ id: string; name: string } | undefined> {
     if (action.kind !== 'session') return undefined
-    const { resolveWorkspaceSessionTarget } = await import('@craft-agent/shared/automations')
-    const resolved = resolveWorkspaceSessionTarget(deps.sessionManager, workspaceId, { id: action.sessionId })
+    const { resolveLoadedWorkspaceSessionTarget } = await import('@craft-agent/shared/automations')
+    const resolved = await resolveLoadedWorkspaceSessionTarget(deps.sessionManager, workspaceId, { id: action.sessionId })
     if (!resolved) throw new Error(PAGE_GRANT_SESSION_TARGET_ERROR)
     const session = deps.sessionManager.getSessions(workspaceId).find((candidate) => candidate.id === resolved)
     if (!session) throw new Error(PAGE_GRANT_SESSION_TARGET_ERROR)
@@ -1378,6 +1380,10 @@ export function registerPagesHandlers(server: RpcServer, deps: HandlerDeps): voi
     await broadcastChanged(workspaceId, workspace.rootPath)
     return { config: result.config, warning: result.warning }
   })
+
+  // No PUBLISH_CLAUDE_ARTIFACT handler (factory-v0162 P2): publishing a page to claude.ai is off
+  // in Vorno. The channel stays declared for wire compatibility; the transport answers
+  // CHANNEL_NOT_FOUND. @craft-agent/shared/pages/claude-artifact is kept but unreferenced here.
 
   // ------------------------------------------------------------------
   // Thumbnails (cached poster). Generation is Electron-main-only; these

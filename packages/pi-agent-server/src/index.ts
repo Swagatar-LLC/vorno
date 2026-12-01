@@ -33,7 +33,6 @@ import {
   createGrepToolDefinition,
   createFindToolDefinition,
   createLsToolDefinition,
-  getAgentDir,
 } from '@earendil-works/pi-coding-agent';
 import type {
   AgentSession,
@@ -64,8 +63,15 @@ setBedrockProviderModule(bedrockProviderModule);
 import { registerBunOAuthFlows } from '@earendil-works/pi-ai/bun-oauth';
 registerBunOAuthFlows();
 
-// Model resolution (extracted for testability + custom-endpoint precedence)
-import { resolvePiModel, isDeniedMiniModelId } from './model-resolution.ts';
+// Model resolution (extracted for testability + custom-endpoint isolation)
+import { resolvePiModel, isDeniedMiniModelId, isModelUsableWithAuth } from './model-resolution.ts';
+import {
+  connectionPiProvider,
+  hasCustomEndpoint,
+  pickCustomEndpointUtilityModel,
+  sessionModelProviderError,
+  syncPiCredentialStore,
+} from './credential-routing.ts';
 import { pickProviderAppropriateMiniModel } from './pick-mini-model.ts';
 import { queryMiniModel } from './mini-model-query.ts';
 import {
@@ -84,6 +90,7 @@ import {
   normalizeCustomEndpointModelEntry,
   stripPiPrefix,
   type CustomEndpointApi,
+  type CustomEndpointConfig,
   type CustomEndpointModelEntry,
   type CustomEndpointModelOverrides,
 } from './custom-endpoint-models.ts';
@@ -96,7 +103,7 @@ import type { LLMQueryRequest, LLMQueryResult } from '../../shared/src/agent/llm
 import { PI_TOOL_NAME_MAP, THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts';
 import { getDefaultSummarizationModel } from '../../shared/src/config/models.ts';
 import { createWebFetchTool } from './tools/web-fetch.ts';
-import { resolveSearchProvider } from './tools/search/resolve-provider.ts';
+import { createLiveSearchProvider } from './tools/search/resolve-provider.ts';
 import { createSearchTool } from './tools/search/create-search-tool.ts';
 import { allowCraftMetadataProperties, stripCraftMetadata } from './craft-metadata-schema.ts';
 import {
@@ -108,7 +115,10 @@ import { readContextUsage, deferContextUsage } from './context-usage.ts';
 import { waitForCompaction, MANUAL_COMPACT_WAIT_MS, PROMPT_COMPACT_WAIT_MS } from './compaction-wait.ts';
 import type { PiCompactResult, PiContextUsagePayload, PiLargeResultGateRequest, PiLargeResultGateResponse } from '../../shared/src/agent/backend/pi/protocol.ts';
 import { createLargeResultGateClient } from './large-result-gate.ts';
-import { adaptCredentialForPiSdk, type PiCredential } from './adapt-credential.ts';
+import type { PiCredential } from './adapt-credential.ts';
+import { resolveCraftAgentDir } from './agent-dir.ts';
+import { regionalProviderBaseUrl, toPiProviderId } from '../../shared/src/config/pi-provider-ids.ts';
+import { providerEndpointEnv } from './provider-endpoint-env.ts';
 
 // ============================================================
 // Types — JSONL Protocol
@@ -135,8 +145,15 @@ interface InitMessage {
   branchFromSdkSessionId?: string;
   branchFromSessionPath?: string;
   branchFromSdkTurnId?: string;
-  customEndpoint?: { api: CustomEndpointApi; supportsImages?: boolean };
+  customEndpoint?: CustomEndpointConfig;
   customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean }>;
+  /** Compact once context reaches this many tokens (config.json `autoCompactWindow`). */
+  autoCompactWindow?: number;
+  /**
+   * The connection's provider, also when there is no piAuth (`environment` auth): the only
+   * provider the session may authenticate (credential-routing.ts).
+   */
+  piAuthProvider?: string;
   piAuth?: { provider: string; credential: PiCredential };
 }
 
@@ -147,7 +164,7 @@ interface RuntimeConfigUpdateMessage {
   providerType?: string;
   authType?: string;
   baseUrl?: string;
-  customEndpoint?: { api: CustomEndpointApi; supportsImages?: boolean };
+  customEndpoint?: CustomEndpointConfig;
   customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean }>;
 }
 
@@ -155,6 +172,7 @@ interface RuntimeConfigUpdateMessage {
 type InboundMessage =
   | InitMessage
   | { type: 'prompt'; id: string; message: string; systemPrompt: string; images?: Array<{ type: 'image'; data: string; mimeType: string }> }
+  /** The whole proxy tool set: it replaces the previous one. */
   | { type: 'register_tools'; tools: ProxyToolDef[] }
   | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean } }
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
@@ -418,11 +436,6 @@ function resolvedCwd(): string {
   return wd;
 }
 
-// Helper: derive preferCustomEndpoint flag from init config
-function shouldPreferCustomEndpoint(): boolean {
-  return Boolean(initConfig?.customEndpoint && initConfig?.baseUrl?.trim());
-}
-
 /**
  * Expose the active Pi model API/provider/base URL to the interceptor process.
  * This gives the interceptor a robust routing hint (instead of brittle URL-only matching).
@@ -480,6 +493,12 @@ function isLocalhostUrl(url: string): boolean {
 let customEndpointModelIds: Set<string> = new Set();
 
 /**
+ * A regional preset (OpenAI EU/US): the SDK provider whose built-in models all go to the
+ * region's API, set at init (pi-provider-ids.ts `regionalProviderBaseUrl`).
+ */
+let pinnedProviderEndpoint: { provider: string; baseUrl: string } | null = null;
+
+/**
  * Register (or re-register) the custom-endpoint provider with the given models.
  * Note: registerProvider replaces the entire provider, so we maintain a Set of all
  * known model IDs and always pass the full set.
@@ -509,12 +528,29 @@ function registerCustomEndpointModels(
     authHeader: true,
     models: allIds.map(id => buildCustomEndpointModelDef(
       id,
-      { supportsImages: initConfig?.customEndpoint?.supportsImages === true },
+      {
+        supportsImages: initConfig?.customEndpoint?.supportsImages === true,
+        maxTokens: initConfig?.customEndpoint?.maxTokens,
+      },
       customModelOverrides.get(id),
       api,
     )),
   });
   debugLog(`Registered custom endpoint: ${baseUrl} with ${allIds.length} model(s) [${allIds.join(', ')}], api: ${api}`);
+}
+
+/**
+ * Register one more model for the custom endpoint and return it: a session model,
+ * set_model or a runtime update can name a model the connection's list doesn't have,
+ * and the endpoint is the only place a custom-endpoint session's model may run.
+ */
+function registerCustomEndpointModel(registry: PiModelRegistry, modelId: string): ReturnType<PiModelRegistry['find']> {
+  const api = initConfig?.customEndpoint?.api;
+  const baseUrl = initConfig?.baseUrl?.trim();
+  if (!api || !baseUrl) return undefined;
+  const bareId = stripPiPrefix(modelId);
+  registerCustomEndpointModels(registry, api, baseUrl, [{ id: bareId }]);
+  return registry.find('custom-endpoint', bareId) ?? undefined;
 }
 
 /**
@@ -541,21 +577,10 @@ async function createAuthenticatedRuntime(): Promise<{
     moduleCredentialStore = new InMemoryCredentialStore();
   }
   const credentials = moduleCredentialStore;
-  if (initConfig?.piAuth) {
-    const { provider, credential } = initConfig.piAuth;
-    const adapted = adaptCredentialForPiSdk(provider, credential);
-    if (adapted) {
-      await credentials.modify(provider, async () => adapted);
-      debugLog(`Injected ${credential.type} credential for provider: ${provider}${
-        adapted.type !== credential.type ? ` (stored as ${adapted.type} for SDK resolution)` : ''}`);
-    } else {
-      debugLog(`Not storing ${credential.type} credential for provider: ${provider} — resolves ambiently from env`);
-    }
-  } else if (initConfig?.apiKey) {
-    const apiKey = initConfig.apiKey;
-    await credentials.modify('anthropic', async () => ({ type: 'api_key', key: apiKey }));
-    debugLog('Injected API key into credential store (legacy fallback)');
-  }
+  // The connection's credential plus blocking entries for every other provider (for a
+  // custom endpoint, whose key goes to the endpoint alone, for all of them), before the
+  // runtime takes its first look at which providers authenticate (credential-routing.ts).
+  await syncPiCredentialStore(credentials, initConfig, debugLog);
 
   if (!moduleRuntimePromise) {
     const build = async (): Promise<{
@@ -570,21 +595,28 @@ async function createAuthenticatedRuntime(): Promise<{
       });
       const modelRegistry = new PiModelRegistry(modelRuntime);
 
+      // A regional preset: the provider's built-in models, all at the region's API (a
+      // registration without models only replaces their base URL).
+      if (pinnedProviderEndpoint) {
+        modelRegistry.registerProvider(pinnedProviderEndpoint.provider, { baseUrl: pinnedProviderEndpoint.baseUrl });
+        debugLog(`Regional API: ${pinnedProviderEndpoint.provider} models go to ${pinnedProviderEndpoint.baseUrl}`);
+      }
+
       // Register custom endpoint models dynamically via Pi SDK's registerProvider API.
       // This makes arbitrary OpenAI/Anthropic-compatible endpoints work through the Pi SDK
       // by creating synthetic Model<Api> objects that the SDK requires. One-time per cache
       // lifetime: later config changes re-register via update_runtime_config, which
       // operates on this same shared registry.
-      const hasCustomEndpoint = !!initConfig?.baseUrl?.trim();
-      if (hasCustomEndpoint && initConfig?.customEndpoint) {
+      const baseUrl = initConfig?.baseUrl?.trim();
+      if (baseUrl && initConfig?.customEndpoint) {
         const { api } = initConfig.customEndpoint;
         const modelEntries: CustomEndpointModelEntry[] = (initConfig.customModels?.length
           ? initConfig.customModels
           : [initConfig.model || 'default']
         ).map(normalizeCustomEndpointModelEntry);
         customEndpointModelIds = new Set();  // Reset on fresh registry creation
-        registerCustomEndpointModels(modelRegistry, api, initConfig.baseUrl!.trim(), modelEntries);
-      } else if (hasCustomEndpoint && !initConfig?.customEndpoint) {
+        registerCustomEndpointModels(modelRegistry, api, baseUrl, modelEntries);
+      } else if (baseUrl && !pinnedProviderEndpoint) {
         debugLog('Custom endpoint without protocol config — models may not resolve. Set customEndpoint.api for proper routing.');
       }
 
@@ -611,41 +643,34 @@ async function ensureSession(): Promise<AgentSession> {
   const { modelRuntime, modelRegistry } = await createAuthenticatedRuntime();
 
   // Build tools: coding tools + web tools wrapped with permission hooks + proxy tools.
-  // Search provider is selected based on the user's LLM connection:
+  // Search provider is selected based on the user's LLM connection (resolve-provider.ts):
   //   - OpenAI/OpenRouter → Responses API built-in web_search
   //   - ChatGPT Plus (openai-codex) → ChatGPT backend responses endpoint
   //   - Google → Gemini API with googleSearch grounding
-  //   - Others → DuckDuckGo fallback
+  //   - Others, and custom endpoints (a base URL that isn't the provider's official
+  //     API) → DuckDuckGo fallback, so their key never reaches the provider
   //
-  // IMPORTANT: resolve dynamically on each search call so token_update refreshes
-  // are used without recreating the session.
-  // The active model is passed so the ChatGPT backend search provider uses a model the
-  // account supports instead of a hardcoded one (craft-agents-oss#1023). Resolved per call
-  // (alongside the provider) so set_model / token_update refreshes are picked up live.
-  const activeSearchModel = () => (initConfig?.model ? stripPiPrefix(initConfig.model) : undefined);
-  const searchProvider = {
-    get name() {
-      return resolveSearchProvider(initConfig?.piAuth, activeSearchModel()).name;
-    },
-    async search(query: string, count: number) {
-      return resolveSearchProvider(initConfig?.piAuth, activeSearchModel()).search(query, count);
-    },
-  };
-  const searchTool = createSearchTool(searchProvider);
+  // IMPORTANT: resolved on each search call from the live initConfig, so token_update
+  // (piAuth), set_model (the model the ChatGPT backend searches with, instead of a
+  // hardcoded one, craft-agents-oss#1023) and update_runtime_config (baseUrl; it
+  // replaces initConfig) take effect without recreating the session.
+  const searchTool = createSearchTool(createLiveSearchProvider(() => initConfig));
   const webFetchTool = createWebFetchTool(() =>
     initConfig ? getSessionPath(initConfig.workspaceRootPath, initConfig.sessionId) : null
   );
   const webTools = [searchTool, webFetchTool];
 
-  // Pi SDK 0.70.0 registration contract:
-  //   - `customTools` accepts ToolDefinition[] — our hook-wrapped objects go here
-  //   - `tools` is a string[] name allowlist — MUST include every tool we want active,
-  //     otherwise Pi SDK defaults to the built-in [read, bash, edit, write] set and
-  //     silently filters out everything else. Custom tool names with matching built-in
-  //     names override the SDK's raw implementation inside _refreshToolRegistry, so
-  //     our hooked versions take effect (permissions + large-response summarization).
-  //   - Do NOT pass tool *objects* to `tools` — `allowedToolNames = new Set(options.tools)`
-  //     then `.has(name)` returns false for every string lookup → zero tools active.
+  // Pi SDK tool registration contract (1.x):
+  //   - `customTools` accepts ToolDefinition[] — our hook-wrapped objects go here.
+  //     A custom tool replaces the built-in of the same name in _refreshToolRegistry,
+  //     so our hooked versions take effect (permissions + large-response summarization).
+  //   - `tools` is an allowlist of tool names (`*` patterns and `+name`/`-name`
+  //     modifiers also exist — keep plain names) and MUST name every tool we want
+  //     active: unlisted built-in, custom and extension tools are filtered out, and a
+  //     named tool is activated even when it is not a default. Our source proxies are
+  //     `mcp__<slug>__<tool>`, so the allowlist also filters Pi-side MCP tools.
+  //   - Do NOT pass tool *objects* to `tools` — names are matched as strings, so
+  //     objects match nothing → zero tools active.
   const builtinDefs = [
     createReadToolDefinition(cwd),
     createBashToolDefinition(cwd),
@@ -664,22 +689,19 @@ async function ensureSession(): Promise<AgentSession> {
   // settingsManager: explicit in-memory settings (retry policy, compaction)
   // instead of the SDK default that merges `<cwd>/.pi/settings.json` from the
   // user's working directory and writes to `<agentDir>/settings.json`.
-  const settingsManager = createCraftSettingsManager('main');
+  const settingsManager = createCraftSettingsManager('main', { autoCompactWindow: initConfig.autoCompactWindow });
+  // Resource isolation: never resolve extensions/skills from ~/.pi/agent.
+  const agentDir = resolveCraftAgentDir(initConfig);
   const sessionOptions: CreateAgentSessionOptions = {
     cwd,
+    agentDir,
     modelRuntime,
     customTools: wrappedAll,
     tools: toolAllowlist,
     settingsManager,
   };
 
-  // Extension isolation: set agentDir to a temp directory under session path
-  // to prevent loading global Pi extensions from ~/.pi/agent
   if (initConfig.sessionPath) {
-    const agentDir = initConfig.agentDir || join(initConfig.sessionPath, '.pi-agent');
-    mkdirSync(agentDir, { recursive: true });
-    sessionOptions.agentDir = agentDir;
-
     // Session resume: use a per-Craft-session directory so the Pi SDK can
     // persist and resume its own session across subprocess restarts.
     // continueRecent() loads the existing session if one exists, otherwise
@@ -687,7 +709,9 @@ async function ensureSession(): Promise<AgentSession> {
     const sessionDir = join(initConfig.sessionPath, '.pi-sessions');
     mkdirSync(sessionDir, { recursive: true });
 
-    if (initConfig.branchFromSessionPath) {
+    // A branch forks from its parent once. Later (the session rebuilt for new tools, the app
+    // restarted) it continues its own file: forking again replaced its history with the parent's.
+    if (initConfig.branchFromSessionPath && !findMostRecentSessionFile(sessionDir)) {
       // Branching: fork from the parent session's Pi session file.
       // Branches must not silently degrade to fresh sessions.
       const parentPiSessionDir = join(initConfig.branchFromSessionPath, '.pi-sessions');
@@ -708,6 +732,10 @@ async function ensureSession(): Promise<AgentSession> {
           throw new Error(`Pi branch preflight failed: branch anchor not found: ${anchorId}`);
         }
         forkedSessionManager.branch(anchorId);
+        // branch() moves the leaf in memory only: the file reopened before the branch's first
+        // message would take its last entry, the parent's latest, as the leaf. An entry under the
+        // anchor (not part of the model's context) keeps the cutoff in the file.
+        forkedSessionManager.appendCustomEntry('craft-branch-point', { anchorId });
         debugLog(`Applied Pi branch cutoff at entry: ${anchorId}`);
       }
 
@@ -718,34 +746,44 @@ async function ensureSession(): Promise<AgentSession> {
 
   }
 
-  // Set model if specified
-  if (initConfig.model) {
+  // Set model if specified. With a custom endpoint the session always runs on an
+  // endpoint model: one the connection's list doesn't have is registered for the
+  // endpoint (as set_model does), and a session without a model takes the first
+  // registered one. The Pi SDK's own default would be a built-in model of the vendor
+  // the endpoint's credential is labelled with. Any other session whose model doesn't
+  // resolve gets the SDK's default model of the connection's provider: the only provider
+  // that authenticates (credential-routing.ts), checked once the session exists.
+  const customEndpointOnly = hasCustomEndpoint(initConfig);
+  const authProvider = connectionPiProvider(initConfig);
+  const sessionModelId = initConfig.model || (customEndpointOnly ? [...customEndpointModelIds][0] : undefined);
+  if (sessionModelId) {
     try {
-      const piModel = resolvePiModel(modelRegistry, initConfig.model, initConfig.piAuth?.provider, shouldPreferCustomEndpoint());
+      const piModel = resolvePiModel(modelRegistry, sessionModelId, authProvider, customEndpointOnly)
+        ?? (customEndpointOnly ? registerCustomEndpointModel(modelRegistry, sessionModelId) : undefined);
       if (piModel) {
         // Verify resolved model's provider is compatible with the authenticated provider.
-        // Without this, a model that resolves to a different provider (e.g. azure-openai-responses
+        // Without this, a model that resolves to a different provider (e.g. azure
         // when authed as github-copilot) would cause "No API key found" at runtime.
-        const resolvedProvider = (piModel as any)?.provider;
-        const isCompatible = !initConfig.piAuth ||
-          resolvedProvider === initConfig.piAuth.provider ||
-          resolvedProvider === 'custom-endpoint';
-        if (isCompatible) {
+        if (isModelUsableWithAuth(piModel.provider, authProvider, customEndpointOnly)) {
           sessionOptions.model = piModel;
           setInterceptorApiHints(piModel as { api?: string; provider?: string; baseUrl?: string });
         } else {
-          debugLog(`Model ${initConfig.model} resolved to incompatible provider ${resolvedProvider} (expected ${initConfig.piAuth!.provider}), skipping`);
+          debugLog(`Model ${sessionModelId} resolved to incompatible provider ${piModel.provider} (expected ${authProvider}), skipping`);
           setInterceptorApiHints(undefined);
         }
       } else {
+        debugLog(`Model ${sessionModelId} did not resolve; the Pi SDK picks its default model of ${authProvider ?? 'any provider that authenticates'}`);
         setInterceptorApiHints(undefined);
       }
     } catch {
-      debugLog(`Could not resolve Pi model: ${initConfig.model}`);
+      debugLog(`Could not resolve Pi model: ${sessionModelId}`);
       setInterceptorApiHints(undefined);
     }
   } else {
     setInterceptorApiHints(undefined);
+  }
+  if (customEndpointOnly && !sessionOptions.model) {
+    throw new Error(`No model for the custom endpoint (session model: ${initConfig.model || 'none'}); not starting the session on the Pi SDK's default model`);
   }
 
   // Set thinking level
@@ -760,13 +798,23 @@ async function ensureSession(): Promise<AgentSession> {
   const systemPromptOverride = createSystemPromptOverride();
   sessionOptions.resourceLoader = await createCraftResourceLoader({
     cwd,
-    agentDir: sessionOptions.agentDir ?? getAgentDir(),
+    agentDir,
     settingsManager,
     systemPromptOverride,
   });
 
   // Create the session — tools flow through customTools + allowlist (see comment above).
   const { session } = await createAgentSession(sessionOptions);
+  // The model the SDK picked when none was set (or restored from the session file) must
+  // belong to the connection too; the blocked store already keeps other providers out.
+  const modelError = sessionModelProviderError(session.model?.provider, initConfig);
+  if (modelError) {
+    session.dispose();
+    throw new Error(`${modelError}; not starting the session (session model: ${initConfig.model || 'none'})`);
+  }
+  if (!sessionOptions.model && session.model) {
+    debugLog(`Session runs on the Pi SDK's default model: ${session.model.provider}/${session.model.id}`);
+  }
   piSession = session;
   piSessionPromptOverride = systemPromptOverride;
 
@@ -822,13 +870,6 @@ async function requestPreToolUseApproval(
 
 function wrapToolsWithHooks(tools: ToolDefinition<any, any>[]): ToolDefinition<any, any>[] {
   return tools.map(tool => wrapSingleTool(tool));
-}
-
-function makeErrorResult(message: string): AgentToolResult<any> {
-  return {
-    content: [{ type: 'text', text: message }],
-    details: { isError: true },
-  };
 }
 
 function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any> {
@@ -900,6 +941,7 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
           return {
             content: [{ type: 'text', text: largeResult.message }],
             details: result.details,
+            ...(result.isError ? { isError: true } : {}),
           };
         }
       } catch (error) {
@@ -922,6 +964,20 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
 // ============================================================
 // Proxy Tools (tools executed in main process)
 // ============================================================
+
+/**
+ * A main-process tool result as a Pi tool result. Failures are flagged with
+ * `isError` (Pi >=0.99) so the model gets an error tool result and
+ * `tool_execution_end.isError` marks the call failed in Craft, as a thrown error
+ * would; before, they reached both as successes.
+ */
+function proxyToolResult(result: { content: string; isError: boolean }): AgentToolResult<undefined> {
+  return {
+    content: [{ type: 'text', text: result.content }],
+    details: undefined,
+    ...(result.isError ? { isError: true } : {}),
+  };
+}
 
 function buildProxyTools(): ToolDefinition<any, any>[] {
   debugLog(`Building proxy tools from ${proxyToolDefs.length} definitions: ${proxyToolDefs.map(t => t.name).join(', ')}`);
@@ -952,10 +1008,7 @@ function buildProxyTools(): ToolDefinition<any, any>[] {
         prefetchCache.delete(toolCallId);
         debugLog(`Prefetch cache hit for ${def.name} (toolCallId: ${toolCallId})`);
         const result = await prefetched;
-        return {
-          content: [{ type: 'text', text: result.content }],
-          details: result.isError ? { isError: true } : undefined,
-        };
+        return proxyToolResult(result);
       }
 
       const inputObj = params as Record<string, unknown>;
@@ -978,10 +1031,7 @@ function buildProxyTools(): ToolDefinition<any, any>[] {
         pendingToolExecutions.set(requestId, { resolve });
       });
 
-      return {
-        content: [{ type: 'text', text: result.content }],
-        details: result.isError ? { isError: true } : undefined,
-      };
+      return proxyToolResult(result);
     },
   }));
 }
@@ -999,38 +1049,48 @@ async function queryLlm(
 
   debugLog('[queryLlm] Starting');
 
-  // Pick mini model. If the configured miniModel uses a different provider than
-  // what the user authenticated with (e.g. gemini-2.5-pro when only anthropic
-  // credentials exist), fall back to the default summarization model which uses
-  // the same provider family.
-  let model = request.model ?? initConfig.miniModel ?? getDefaultSummarizationModel();
-
-  // Create authenticated runtime upfront — used by both the provider guard and the ephemeral session.
+  // Create authenticated runtime upfront — used by both the provider guard and the ephemeral
+  // session; it also registers the custom endpoint's models.
   const { modelRuntime, modelRegistry } = await createAuthenticatedRuntime();
   lifecycle.throwIfCancelled();
 
-  const piAuthProvider = initConfig.piAuth?.provider;
+  const authProvider = connectionPiProvider(initConfig);
+  const customEndpointOnly = hasCustomEndpoint(initConfig);
+  let model: string;
 
-  // If piAuth is set, ensure the mini model uses the same provider.
-  // Pi SDK will fail with "No API key found" if the model requires a different provider.
-  // Exception: 'custom-endpoint' provider is always compatible because it has its own
-  // API key configured via resolveCustomEndpointApiKey() and doesn't use the credential store.
-  if (initConfig.piAuth) {
-    const authProvider = initConfig.piAuth.provider;
-    const bareModel = model.startsWith('pi/') ? model.slice(3) : model;
-    const resolved = resolvePiModel(modelRegistry, bareModel, authProvider, shouldPreferCustomEndpoint());
-    const resolvedProvider = (resolved as any)?.provider;
-    const isCompatible = resolvedProvider === authProvider || resolvedProvider === 'custom-endpoint';
-    if (!resolved || !isCompatible || isDeniedMiniModelId(model, piAuthProvider)) {
-      // Anthropic: keep Haiku (the cheap/fast mini). For every other provider
-      // Haiku is unresolvable, so walk PI_PREFERRED_DEFAULTS for a model that
-      // actually works under the user's auth.
-      const providerDefault = authProvider === 'anthropic'
-        ? undefined
-        : pickProviderAppropriateMiniModel(authProvider, modelRegistry, shouldPreferCustomEndpoint());
-      const fallback = providerDefault ?? getDefaultSummarizationModel();
-      debugLog(`[queryLlm] Model ${bareModel} incompatible with ${authProvider} (resolved: ${resolvedProvider}), falling back to ${fallback}`);
-      model = fallback;
+  if (customEndpointOnly) {
+    // A custom endpoint's key goes to the endpoint alone: a model the endpoint hasn't
+    // registered falls back to one it has, never to a vendor's mini model or Haiku.
+    const requested = request.model ?? initConfig.miniModel;
+    const endpointModel = pickCustomEndpointUtilityModel(requested, initConfig, customEndpointModelIds);
+    if (!endpointModel) throw new Error('No model is registered for the custom endpoint');
+    if (requested && endpointModel !== requested) {
+      debugLog(`[queryLlm] Model ${requested} is not registered for the custom endpoint, using ${endpointModel}`);
+    }
+    model = endpointModel;
+  } else {
+    // Pick mini model. If the configured miniModel uses a different provider than
+    // what the user authenticated with (e.g. gemini-2.5-pro when only anthropic
+    // credentials exist), fall back to the default summarization model which uses
+    // the same provider family.
+    model = request.model ?? initConfig.miniModel ?? getDefaultSummarizationModel();
+
+    // Keep the mini model on the connection's provider: it is the only one that
+    // authenticates (credential-routing.ts).
+    if (authProvider) {
+      const bareModel = model.startsWith('pi/') ? model.slice(3) : model;
+      const resolved = resolvePiModel(modelRegistry, bareModel, authProvider, false);
+      if (!isModelUsableWithAuth(resolved?.provider, authProvider, false) || isDeniedMiniModelId(model, authProvider)) {
+        // Anthropic: keep Haiku (the cheap/fast mini). For every other provider
+        // Haiku is unresolvable, so walk PI_PREFERRED_DEFAULTS for a model that
+        // actually works under the user's auth.
+        const providerDefault = authProvider === 'anthropic'
+          ? undefined
+          : pickProviderAppropriateMiniModel(authProvider, modelRegistry, false);
+        const fallback = providerDefault ?? getDefaultSummarizationModel();
+        debugLog(`[queryLlm] Model ${bareModel} incompatible with ${authProvider} (resolved: ${resolved?.provider}), falling back to ${fallback}`);
+        model = fallback;
+      }
     }
   }
 
@@ -1042,19 +1102,22 @@ async function queryLlm(
     // fall back to its own internal default (which may require a provider
     // the user hasn't authenticated with, surfacing as a misleading
     // "No API key found for <provider>" error).
-    const piModel = resolvePiModel(modelRegistry, modelId, initConfig!.piAuth?.provider, shouldPreferCustomEndpoint());
+    const piModel = resolvePiModel(modelRegistry, modelId, authProvider, customEndpointOnly);
     if (!piModel) {
       throw new Error(
-        `Could not resolve mini model "${modelId}" for provider "${initConfig!.piAuth?.provider ?? '(unknown)'}"`,
+        `Could not resolve mini model "${modelId}" for provider "${authProvider ?? (customEndpointOnly ? 'custom-endpoint' : '(unknown)')}"`,
       );
     }
 
-    // Create minimal ephemeral session. The resource loader mirrors the SDK
-    // default (same cwd, default agentDir) plus the system-prompt override.
+    // Create minimal ephemeral session: no tools (an empty allowlist also keeps
+    // extension and MCP tools out), and the same isolated agentDir as the main
+    // session plus the system-prompt override.
     const ephemeralSettings = createCraftSettingsManager('ephemeral');
     const ephemeralPromptOverride = createSystemPromptOverride();
+    const ephemeralAgentDir = resolveCraftAgentDir(initConfig!);
     const ephemeralOptions: CreateAgentSessionOptions = {
       cwd: resolvedCwd(),
+      agentDir: ephemeralAgentDir,
       modelRuntime,
       tools: [],
       sessionManager: PiSessionManager.inMemory(),
@@ -1062,7 +1125,7 @@ async function queryLlm(
       model: piModel,
       resourceLoader: await createCraftResourceLoader({
         cwd: resolvedCwd(),
-        agentDir: getAgentDir(),
+        agentDir: ephemeralAgentDir,
         settingsManager: ephemeralSettings,
         systemPromptOverride: ephemeralPromptOverride,
       }),
@@ -1150,9 +1213,9 @@ async function queryLlm(
     model,
     miniModel: initConfig.miniModel,
     sessionModel: initConfig.model,
-    authProvider: piAuthProvider,
+    authProvider,
     modelRegistry,
-    preferCustomEndpoint: shouldPreferCustomEndpoint(),
+    customEndpointOnly,
     onFallback: (rejectedModel, retryModel) => {
       debugLog(`[queryLlm] Model ${rejectedModel} unavailable, retrying with ${retryModel}`);
     },
@@ -1348,6 +1411,28 @@ function handleSessionEvent(event: AgentSessionEvent): void {
 // Command Handlers
 // ============================================================
 
+/**
+ * Tenant-specific endpoints (Azure OpenAI, Cloudflare AI Gateway) reach the Pi SDK
+ * through env vars derived from the connection's base URL. Re-applied on runtime
+ * config updates so an edited endpoint takes effect without a subprocess restart.
+ */
+function applyProviderEndpointEnv(config: InitMessage): void {
+  const provider = config.piAuth?.provider ?? config.piAuthProvider;
+  const env = providerEndpointEnv(provider, config.baseUrl);
+  for (const [key, value] of Object.entries(env)) {
+    process.env[key] = value;
+    debugLog(`Set ${key}=${value}`);
+  }
+  if (provider === 'cloudflare-ai-gateway' && !env.CLOUDFLARE_GATEWAY_ID) {
+    debugLog(`Cloudflare AI Gateway: base URL ${config.baseUrl ?? '(none)'} has no account/gateway id`);
+  }
+}
+
+/** Craft wire auth with the provider id the Pi SDK knows (see pi-provider-ids.ts). */
+function toPiAuth(piAuth: NonNullable<InitMessage['piAuth']>): NonNullable<InitMessage['piAuth']> {
+  return { ...piAuth, provider: toPiProviderId(piAuth.provider) };
+}
+
 async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promise<void> {
   // A re-init invalidates every utility query created under the old credentials.
   ephemeralQueries.cancelAll(new EphemeralQueryCancelledError('Pi server reinitialized'));
@@ -1370,14 +1455,24 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
   moduleRuntimePromise = null;
   piModelRegistry = null;
 
-  initConfig = msg;
+  // A regional preset's requests, search included, go to the region's API whatever base URL
+  // the connection has stored. Not a custom endpoint's, whatever its credential is labelled
+  // with: its key goes to the endpoint alone.
+  const craftProvider = msg.piAuth?.provider ?? msg.piAuthProvider;
+  const regionalBaseUrl = hasCustomEndpoint(msg) ? undefined : regionalProviderBaseUrl(craftProvider);
+  pinnedProviderEndpoint = craftProvider && regionalBaseUrl
+    ? { provider: toPiProviderId(craftProvider), baseUrl: regionalBaseUrl }
+    : null;
 
-  // Azure OpenAI requires a tenant-specific endpoint URL.
-  // The Pi SDK (via Vercel AI SDK) reads AZURE_OPENAI_BASE_URL from env.
-  if (msg.piAuth?.provider === 'azure-openai-responses' && msg.baseUrl) {
-    process.env.AZURE_OPENAI_BASE_URL = msg.baseUrl;
-    debugLog(`Set AZURE_OPENAI_BASE_URL=${msg.baseUrl}`);
-  }
+  // Craft's stored provider ids → Pi SDK ids, once, so every consumer below
+  // (credential store, model resolution, search) sees the SDK's id.
+  initConfig = {
+    ...msg,
+    ...(msg.piAuth ? { piAuth: toPiAuth(msg.piAuth) } : {}),
+    ...(msg.piAuthProvider ? { piAuthProvider: toPiProviderId(msg.piAuthProvider) } : {}),
+    ...(pinnedProviderEndpoint ? { baseUrl: pinnedProviderEndpoint.baseUrl } : {}),
+  };
+  applyProviderEndpointEnv(initConfig);
 
   // Start callback server for call_llm (idempotent — skips if already running)
   await startCallbackServer();
@@ -1396,14 +1491,21 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
     // If proxy tools changed since last session creation, dispose and recreate.
     // This avoids calling _buildRuntime() for dynamic tool updates — instead
     // we create a fresh session via continueRecent() with all tools known upfront.
+    // Not while the session still runs something (a compaction or retry after the last run):
+    // disposing it would abort that, so the new tools wait for a later prompt.
     if (toolsChanged && piSession) {
-      debugLog('Recreating session due to tool changes');
-      if (unsubscribeEvents) {
-        unsubscribeEvents();
-        unsubscribeEvents = null;
+      await waitForCompaction(piSession, { timeoutMs: PROMPT_COMPACT_WAIT_MS, log: debugLog });
+      if (piSession.isStreaming || piSession.isCompacting) {
+        debugLog('Tools changed while the session is busy: recreating it at a later prompt');
+      } else {
+        debugLog('Recreating session due to tool changes');
+        if (unsubscribeEvents) {
+          unsubscribeEvents();
+          unsubscribeEvents = null;
+        }
+        piSession.dispose();
+        piSession = null;
       }
-      piSession.dispose();
-      piSession = null;
     }
 
     const session = await ensureSession();
@@ -1453,17 +1555,14 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
 }
 
 function handleRegisterTools(msg: Extract<InboundMessage, { type: 'register_tools' }>): void {
-  // Merge: replace existing tools by name, add new ones
-  const incoming = new Map(msg.tools.map(t => [t.name, t]));
-  proxyToolDefs = [
-    ...proxyToolDefs.filter(t => !incoming.has(t.name)),
-    ...msg.tools,
-  ];
-  debugLog(`Registered ${msg.tools.length} proxy tools (total: ${proxyToolDefs.length}): ${msg.tools.map(t => t.name).join(', ')}`);
+  // The main process sends the whole set: a tool it leaves out (a source turned off) is dropped
+  const changed = JSON.stringify(msg.tools) !== JSON.stringify(proxyToolDefs);
+  proxyToolDefs = msg.tools;
+  debugLog(`Registered ${msg.tools.length} proxy tools${changed ? '' : ' (unchanged)'}: ${msg.tools.map(t => t.name).join(', ')}`);
 
   // If session exists, mark for recreation on next prompt.
   // Don't dispose mid-generation — the flag is checked in handlePrompt().
-  if (piSession) {
+  if (piSession && changed) {
     toolsChanged = true;
     debugLog('Proxy tools changed — session will be recreated on next prompt');
   }
@@ -1646,10 +1745,16 @@ async function handleUpdateRuntimeConfig(msg: RuntimeConfigUpdateMessage): Promi
       model: msg.model,
       providerType: msg.providerType ?? initConfig.providerType,
       authType: msg.authType ?? initConfig.authType,
-      baseUrl: msg.baseUrl,
+      baseUrl: pinnedProviderEndpoint?.baseUrl ?? msg.baseUrl,
       customEndpoint: msg.customEndpoint,
       customModels: msg.customModels,
     };
+    applyProviderEndpointEnv(initConfig);
+    // The base URL and protocol change in place, so whether the credential may sit in
+    // the Pi store can too.
+    if (moduleCredentialStore) {
+      await syncPiCredentialStore(moduleCredentialStore, initConfig, debugLog);
+    }
 
     if (piModelRegistry && initConfig.baseUrl?.trim() && initConfig.customEndpoint) {
       const modelEntries: CustomEndpointModelEntry[] = (initConfig.customModels?.length
@@ -1663,12 +1768,11 @@ async function handleUpdateRuntimeConfig(msg: RuntimeConfigUpdateMessage): Promi
     }
 
     if (piSession && piModelRegistry) {
-      let piModel = resolvePiModel(piModelRegistry, msg.model, initConfig.piAuth?.provider, shouldPreferCustomEndpoint());
-      if (!piModel && initConfig.baseUrl?.trim() && initConfig.customEndpoint) {
-        const bareId = stripPiPrefix(msg.model);
-        registerCustomEndpointModels(piModelRegistry, initConfig.customEndpoint.api, initConfig.baseUrl.trim(), [{ id: bareId }]);
-        piModel = piModelRegistry.find('custom-endpoint', bareId) ?? undefined;
-        debugLog(`[runtime_config] Dynamically registered custom endpoint model: ${bareId}`);
+      const customEndpointOnly = hasCustomEndpoint(initConfig);
+      let piModel = resolvePiModel(piModelRegistry, msg.model, connectionPiProvider(initConfig), customEndpointOnly);
+      if (!piModel && customEndpointOnly) {
+        piModel = registerCustomEndpointModel(piModelRegistry, msg.model);
+        debugLog(`[runtime_config] Dynamically registered custom endpoint model: ${stripPiPrefix(msg.model)}`);
       }
 
       if (!piModel) {
@@ -1696,16 +1800,15 @@ async function handleSetModel(msg: Extract<InboundMessage, { type: 'set_model' }
     debugLog(`[set_model] No active session or model registry, ignoring`);
     return;
   }
-  let piModel = resolvePiModel(piModelRegistry, msg.model, initConfig?.piAuth?.provider, shouldPreferCustomEndpoint());
+  const customEndpointOnly = hasCustomEndpoint(initConfig);
+  let piModel = resolvePiModel(piModelRegistry, msg.model, connectionPiProvider(initConfig), customEndpointOnly);
 
   // For custom endpoints, dynamically register unknown models so mid-session switching works.
   // Uses registerCustomEndpointModels which accumulates into the existing model set
   // (registerProvider replaces, so we track all IDs and re-register the full set).
-  if (!piModel && initConfig?.baseUrl?.trim() && initConfig?.customEndpoint) {
-    const bareId = stripPiPrefix(msg.model);
-    registerCustomEndpointModels(piModelRegistry, initConfig.customEndpoint.api, initConfig.baseUrl!.trim(), [{ id: bareId }]);
-    piModel = piModelRegistry.find('custom-endpoint', bareId) ?? undefined;
-    debugLog(`[set_model] Dynamically registered custom endpoint model: ${bareId}`);
+  if (!piModel && customEndpointOnly) {
+    piModel = registerCustomEndpointModel(piModelRegistry, msg.model);
+    debugLog(`[set_model] Dynamically registered custom endpoint model: ${stripPiPrefix(msg.model)}`);
   }
 
   if (!piModel) {
@@ -1865,15 +1968,14 @@ async function processMessage(msg: InboundMessage): Promise<void> {
 
     case 'token_update':
       if (moduleCredentialStore) {
-        const { provider, credential } = msg.piAuth;
-        const adapted = adaptCredentialForPiSdk(provider, credential);
-        if (adapted) {
-          await moduleCredentialStore.modify(provider, async () => adapted);
-        }
+        const piAuth = toPiAuth(msg.piAuth);
         if (initConfig) {
-          initConfig.piAuth = msg.piAuth;
+          initConfig.piAuth = piAuth;
         }
-        debugLog(`Updated ${credential.type} credential for provider: ${provider}`);
+        // Same rules as at runtime creation: only the connection's provider authenticates,
+        // and a custom endpoint's key stays out of the store.
+        await syncPiCredentialStore(moduleCredentialStore, initConfig, debugLog);
+        debugLog(`Updated ${piAuth.credential.type} credential for provider: ${piAuth.provider}`);
       } else {
         debugLog('token_update received but no credential store initialized');
       }

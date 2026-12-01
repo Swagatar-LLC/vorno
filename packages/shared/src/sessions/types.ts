@@ -11,6 +11,7 @@
 
 import type { PermissionMode } from '../agent/mode-manager.ts';
 import type { ThinkingLevel } from '../agent/thinking-levels.ts';
+import type { BoundPr, PrMonitorState } from '../protocol/pr-watch.ts';
 import type { StoredAttachment, MessageRole, ToolStatus, AuthRequestType, AuthStatus, CredentialInputMode, StoredMessage, ContextUsageSnapshot } from '@craft-agent/core/types';
 
 /**
@@ -36,6 +37,12 @@ export const SESSION_PERSISTENT_FIELDS = [
   'enabledSourceSlugs', 'permissionMode', 'previousPermissionMode', 'workingDirectory',
   // Model/Connection
   'model', 'llmConnection', 'connectionLocked', 'thinkingLevel', 'fastMode',
+  // Coding mode (lean coding prompt + tool profile; fixed once the session has messages)
+  'codingMode',
+  // Coding mode: PRs pinned to this session (chat-header PR carousel; see protocol/pr-watch BoundPr)
+  'boundPrs',
+  // Coding mode: per-PR monitor state (auto-fix toggle + what it last acted on), keyed by PR id
+  'prMonitors',
   // Sharing
   'sharedUrl', 'sharedId', 'shareEditToken',
   // Plan execution
@@ -57,6 +64,7 @@ export const SESSION_PERSISTENT_FIELDS = [
   'contextThresholdState',
   // Project binding (workspace-scoped grouping)
   'projectId',
+  'projectOverride',
   // Kanban: task/subtask hierarchy + board column
   'parentSessionId',
   'kanbanColumn',
@@ -66,6 +74,7 @@ export const SESSION_PERSISTENT_FIELDS = [
   'taskNodeId',
   'taskNodeCount',
   'taskDraft',
+  'taskContextFingerprint',
 ] as const;
 
 export type SessionPersistentField = typeof SESSION_PERSISTENT_FIELDS[number];
@@ -104,6 +113,8 @@ export interface SessionTokenUsage {
   contextWindow?: number;
   /** Current occupancy, independent from billable/cumulative token counters. */
   contextUsage?: ContextUsageSnapshot;
+  /** Backend running totals already counted into costUsd/outputTokens (see AgentEventUsage.runningTotals). */
+  lastRunningTotals?: { costUsd: number; outputTokens: number };
 }
 
 /**
@@ -207,6 +218,12 @@ export interface SessionConfig {
   thinkingLevel?: ThinkingLevel;
   /** When true, enable Anthropic fast mode (sticky per session, capability-gated by supportsFastMode). */
   fastMode?: boolean;
+  /** Coding mode: lean coding system prompt and session-tool profile. Fixed once the session has messages. */
+  codingMode?: boolean;
+  /** Coding mode: PRs pinned to this session, shown in the chat-header PR carousel (pr_bind / pr_unbind). */
+  boundPrs?: BoundPr[];
+  /** Coding mode: per-PR monitor state (auto-fix), keyed by PR id `host/owner/repo#number`. */
+  prMonitors?: Record<string, PrMonitorState>;
   /**
    * Pending plan execution state - tracks "Accept & Compact" flow.
    * When set, indicates a plan needs to be executed after compaction completes.
@@ -271,6 +288,8 @@ export interface SessionConfig {
   contextThresholdState?: ContextThresholdState;
   /** Workspace-scoped project id this session belongs to (undefined = unbound). */
   projectId?: string;
+  /** This child explicitly uses a different project (or no project) instead of following its parent. */
+  projectOverride?: true;
   /** Parent session id — when set, this session is a subtask of the parent (undefined = top-level task). */
   parentSessionId?: string;
   /** Kanban board column id ('todo' | 'in-progress' | 'done'). Drag-to-move target; independent of sessionStatus. */
@@ -285,6 +304,8 @@ export interface SessionConfig {
   taskNodeCount?: number;
   /** Tasks Conductor: generate-time draft orchestrator. Hidden from the board until adopted (promoted) by createTask. */
   taskDraft?: boolean;
+  /** Tasks Conductor: fingerprint of the task spec context last sent to this task session's agent (sent again when the spec changes). */
+  taskContextFingerprint?: string;
 }
 
 /**
@@ -373,6 +394,12 @@ export interface SessionHeader {
   thinkingLevel?: ThinkingLevel;
   /** When true, enable Anthropic fast mode (sticky per session, capability-gated by supportsFastMode). */
   fastMode?: boolean;
+  /** Coding mode: lean coding system prompt and session-tool profile. Fixed once the session has messages. */
+  codingMode?: boolean;
+  /** Coding mode: PRs pinned to this session, shown in the chat-header PR carousel (pr_bind / pr_unbind). */
+  boundPrs?: BoundPr[];
+  /** Coding mode: per-PR monitor state (auto-fix), keyed by PR id `host/owner/repo#number`. */
+  prMonitors?: Record<string, PrMonitorState>;
   /**
    * Pending plan execution state - tracks "Accept & Compact" flow.
    * When set, indicates a plan needs to be executed after compaction completes.
@@ -412,6 +439,8 @@ export interface SessionHeader {
   contextThresholdState?: ContextThresholdState;
   /** Workspace-scoped project id this session belongs to (undefined = unbound). */
   projectId?: string;
+  /** This child explicitly uses a different project (or no project) instead of following its parent. */
+  projectOverride?: true;
   /** Parent session id — when set, this session is a subtask of the parent (undefined = top-level task). */
   parentSessionId?: string;
   /** Kanban board column id ('todo' | 'in-progress' | 'done'). Drag-to-move target; independent of sessionStatus. */
@@ -426,6 +455,8 @@ export interface SessionHeader {
   taskNodeCount?: number;
   /** Tasks Conductor: generate-time draft orchestrator. Hidden from the board until adopted (promoted) by createTask. */
   taskDraft?: boolean;
+  /** Tasks Conductor: fingerprint of the task spec context last sent to this task session's agent (sent again when the spec changes). */
+  taskContextFingerprint?: string;
   // Pre-computed fields for fast list loading
   /** Number of messages in session */
   messageCount: number;
@@ -502,6 +533,12 @@ export interface SessionMetadata {
   thinkingLevel?: ThinkingLevel;
   /** When true, enable Anthropic fast mode (sticky per session, capability-gated by supportsFastMode). */
   fastMode?: boolean;
+  /** Coding mode: lean coding system prompt and session-tool profile. Fixed once the session has messages. */
+  codingMode?: boolean;
+  /** Coding mode: PRs pinned to this session, shown in the chat-header PR carousel (pr_bind / pr_unbind). */
+  boundPrs?: BoundPr[];
+  /** Coding mode: per-PR monitor state (auto-fix), keyed by PR id `host/owner/repo#number`. */
+  prMonitors?: Record<string, PrMonitorState>;
   /** ID of last message user has read - for unread detection */
   lastReadMessageId?: string;
   /** ID of the last final (non-intermediate) assistant message - for unread detection */
@@ -524,6 +561,8 @@ export interface SessionMetadata {
   branchFromMessageId?: string;
   /** Workspace-scoped project id this session belongs to (undefined = unbound). */
   projectId?: string;
+  /** This child explicitly uses a different project (or no project) instead of following its parent. */
+  projectOverride?: true;
   /** Parent session id — when set, this session is a subtask of the parent (undefined = top-level task). */
   parentSessionId?: string;
   /** Kanban board column id ('todo' | 'in-progress' | 'done'). Drag-to-move target; independent of sessionStatus. */
@@ -538,4 +577,6 @@ export interface SessionMetadata {
   taskNodeCount?: number;
   /** Tasks Conductor: generate-time draft orchestrator. Hidden from the board until adopted (promoted) by createTask. */
   taskDraft?: boolean;
+  /** Tasks Conductor: fingerprint of the task spec context last sent to this task session's agent (sent again when the spec changes). */
+  taskContextFingerprint?: string;
 }

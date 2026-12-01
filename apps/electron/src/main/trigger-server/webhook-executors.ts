@@ -30,7 +30,7 @@ import {
   createPromptHistoryEntry,
   checkStatusAction,
   sessionActionOutcome,
-  resolveWorkspaceSessionTarget,
+  resolveLoadedWorkspaceSessionTarget,
   type AutomationCause,
   type ContextActionRejection,
   type PendingPrompt,
@@ -66,6 +66,12 @@ export interface WebhookSessionManager {
   }): Promise<{ sessionId: string }>
   getSession(sessionId: string): Promise<Session | null>
   getSessions(workspaceId?: string): Session[]
+  /**
+   * Settles once the startup session load has populated `getSessions` (see
+   * `SessionManager.whenSessionsLoaded`). Target resolution awaits it so an
+   * action arriving right after startup does not drop as target-not-found.
+   */
+  whenSessionsLoaded?(): Promise<void>
   setSessionStatus(
     sessionId: string,
     status: SessionStatus,
@@ -74,6 +80,13 @@ export interface WebhookSessionManager {
   ): Promise<void>
   setSessionLabels(sessionId: string, labels: string[], cause?: AutomationCause): void
   sendMessage(sessionId: string, message: string): Promise<void>
+  /**
+   * `sendMessage` that reports a turn which failed without rejecting (a backend
+   * that never starts resolves the send with an `error` event). The real
+   * SessionManager always provides it; it is optional only so narrow test fakes
+   * that never fail need not implement it. When present it is the one used.
+   */
+  sendMessageWithOutcome?(sessionId: string, message: string): Promise<{ ok: true } | { ok: false; error: string }>
   /**
    * fork(PLAN-030 Phase 3). One method rather than the three setters it wraps
    * (`updateWorkingDirectory` / `setSessionSources` / `setSessionPermissionMode`): the
@@ -168,7 +181,7 @@ export function createDesktopWebhookExecutors(sm: WebhookSessionManager): Webhoo
     // shared resolver matches inside this workspace's own session list instead,
     // so containment is a property of the lookup rather than a check that a
     // later edit can drop. Page callbacks use the same primitive.
-    const sessionId = resolveWorkspaceSessionTarget(sm, ws.workspaceId, action.target)
+    const sessionId = await resolveLoadedWorkspaceSessionTarget(sm, ws.workspaceId, action.target)
     if (!sessionId) {
       await safeAppendHistory(rootPath, sessionActionHistoryEntry(action, sessionActionOutcome.targetNotFound, false, {
         target: action.target,
@@ -216,7 +229,15 @@ export function createDesktopWebhookExecutors(sm: WebhookSessionManager): Webhoo
       if (action.type === 'send-message') {
         // Embedded host CAN inject into the live desktop session (unlike standalone).
         const message = action.message ?? ''
-        await sm.sendMessage(sessionId, message)
+        // A resolved send is not a delivered one: under the no-throw setup
+        // contract a backend that never starts resolves with an `error` event.
+        const outcome = sm.sendMessageWithOutcome
+          ? await sm.sendMessageWithOutcome(sessionId, message)
+          : (await sm.sendMessage(sessionId, message), { ok: true as const })
+        if (!outcome.ok) {
+          await safeAppendHistory(rootPath, sessionActionHistoryEntry(action, sessionActionOutcome.error(outcome.error), false, { sessionId }))
+          return { ok: false, error: outcome.error }
+        }
         await safeAppendHistory(rootPath, sessionActionHistoryEntry(action, sessionActionOutcome.sendMessage, true, { sessionId }))
         return { ok: true, sessionId }
       }

@@ -78,6 +78,20 @@ bun run typecheck:all
 
 Some OAuth integrations (Slack, Microsoft) require credentials baked into the build. Copy `.env.example` to `.env` and fill in what you need. Google OAuth credentials are provided per-source by the user rather than baked in.
 
+**Microsoft without `MICROSOFT_OAUTH_CLIENT_ID`:** a Microsoft source can bring its own app registration instead. Register an app in the Microsoft Entra admin center with the redirect URIs `http://localhost/callback` and the OAuth relay callback (`OAUTH_RELAY_CALLBACK_URL` in `packages/core/src/branding.ts`) under **Mobile and desktop applications** (no client secret), then add its IDs to the source's `config.json`:
+
+```json
+{
+  "api": {
+    "microsoftService": "outlook",
+    "microsoftOAuthClientId": "your-application-client-id",
+    "microsoftTenantId": "your-directory-tenant-id"
+  }
+}
+```
+
+`microsoftTenantId` is needed only for a single-tenant app.
+
 ## Configuration
 
 Configuration is stored at `~/.craft-agent/` (this path is retained from upstream for on-disk compatibility):

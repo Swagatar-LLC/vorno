@@ -87,6 +87,10 @@ export interface SessionScopedToolCallbacks {
   createTaskFn?: (
     input: import('@craft-agent/session-tools-core').CreateTaskInput
   ) => Promise<import('@craft-agent/session-tools-core').CreateTaskResult>;
+  /** Append a dated note to the session's project MEMORY.md (project_memory_append). */
+  appendProjectMemoryFn?: (
+    input: import('@craft-agent/session-tools-core').ProjectMemoryAppendInput
+  ) => Promise<import('@craft-agent/session-tools-core').ProjectMemoryAppendResult>;
   /**
    * Pages tools (list/get/create/update/write data/delete) — grouped in one
    * object because the six operations always ship together. Wired by
@@ -94,11 +98,22 @@ export interface SessionScopedToolCallbacks {
    */
   pages?: import('@craft-agent/session-tools-core').PagesToolCallbacks;
   /**
+   * MCP source resources & prompts tools (source_list_resources/read_resource/
+   * list_prompts/get_prompt). Wired by SessionManager to the session's MCP pool,
+   * read at call time; only the session's enabled, connected sources are reachable.
+   */
+  mcpSources?: import('@craft-agent/session-tools-core').McpSourceToolCallbacks;
+  /**
    * Decision-layer callback for the `decide` tool (Jev / System One). Wired by
    * SessionManager from `@craft-agent/shared/decisions`; gating (Settings switch,
    * feature toggle, key) happens inside the callback at call time.
    */
   decide?: import('@craft-agent/session-tools-core').DecisionToolCallbacks;
+  /**
+   * PR watcher tools (pr_status / pr_bind / pr_unbind / pr_set_auto_merge) for Coding mode. Wired by
+   * SessionManager bound to the invoking session; the server-side watcher holds the credentials.
+   */
+  prWatch?: import('@craft-agent/session-tools-core').PrWatchToolCallbacks;
 }
 
 // Registry of callbacks keyed by sessionId

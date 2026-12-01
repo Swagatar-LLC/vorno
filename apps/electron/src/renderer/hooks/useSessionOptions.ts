@@ -28,6 +28,8 @@ export interface SessionOptions {
   thinkingLevel: ThinkingLevel
   /** Session-level Anthropic fast-mode flag — sticky per session, capability-gated. */
   fastMode: boolean
+  /** Coding mode — lean coding prompt and session tools; fixed once the conversation starts */
+  codingMode: boolean
 }
 
 /** Default values for new sessions */
@@ -35,6 +37,7 @@ export const defaultSessionOptions: SessionOptions = {
   permissionMode: 'ask', // Default to ask mode (prompt for permissions)
   thinkingLevel: DEFAULT_THINKING_LEVEL, // Default to 'medium' level
   fastMode: false, // Fast mode off by default — user opts in per session
+  codingMode: false,
 }
 
 /** Type for partial updates to session options */

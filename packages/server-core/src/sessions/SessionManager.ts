@@ -1,13 +1,13 @@
 import type { EventSink, RpcServer } from '@craft-agent/server-core/transport'
 import { CLIENT_BROWSER_INVOKE } from '@craft-agent/server-core/transport'
-import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@craft-agent/server-core/handlers'
+import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput, AdmittedMessage, MessageAdmission } from '@craft-agent/server-core/handlers'
 import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@craft-agent/server-core/handlers'
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@craft-agent/server-core/runtime'
 import { basename, dirname, join } from 'path'
 import { existsSync } from 'fs'
 import { readFile, writeFile, mkdir } from 'fs/promises'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, type ChatOptions, getPermissionMode, setPermissionMode, setGuardedModeActiveResolver, clampPermissionMode, planExecutionMode, parsePermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, type PermissionMode, unregisterSessionScopedToolCallbacks, mergeSessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, type BrowserPaneFns, generateConversationSummary, isKeepBackgroundTasksAliveEnabled } from '@craft-agent/shared/agent'
 import {
   resolveSessionConnection,
@@ -20,7 +20,7 @@ import {
   type BackendHostRuntimeContext,
   type PostInitResult,
 } from '@craft-agent/shared/agent/backend'
-import { getLlmConnection, getLlmConnections, getDefaultLlmConnection, getDefaultThinkingLevel, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior, getPersistedUiLanguage, resolveTitleLanguageName } from '@craft-agent/shared/config'
+import { getLlmConnection, getLlmConnections, getDefaultThinkingLevel, canSwitchClaudeAccount, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior, getPersistedUiLanguage, resolveTitleLanguageName } from '@craft-agent/shared/config'
 import type { MidStreamBehavior } from '@craft-agent/shared/config'
 import { PrivilegedExecutionBroker } from '@craft-agent/server-core/services'
 import { isValidWorkingDirectory } from '../utils/path-validation'
@@ -62,6 +62,7 @@ import {
   getSessionPath as getSessionStoragePath,
   ensureSessionDir,
   getSessionFilePath,
+  readSessionHeader,
   generateSessionId,
   sessionPersistenceQueue,
   type SessionWriteKey,
@@ -82,23 +83,28 @@ import {
   pickSessionFields,
 } from '@craft-agent/shared/sessions'
 import { serializeHeaderCredential, loadWorkspaceSources, loadAllSources, getSourcesBySlugs, isSourceUsable, type LoadedSource, type McpServerConfig, getSourcesNeedingAuth, getSourceCredentialManager, getSourceServerBuilder, type SourceWithCredential, isApiOAuthProvider, hasRenewEndpoint, SERVER_BUILD_ERRORS, TokenRefreshManager, createTokenGetter } from '@craft-agent/shared/sources'
-import { listTaskSlugs, loadTaskSpec, parseTaskSpec, uniqueTaskSlug } from '@craft-agent/shared/tasks'
+import { buildTaskSessionContext, listTaskSlugs, loadTaskSpec, parseTaskSpec, taskSubtasks, taskYamlPath, uniqueTaskSlug, type TaskSpec } from '@craft-agent/shared/tasks'
+import type { SessionTaskInfo } from '@craft-agent/session-tools-core'
 import { createTaskFromSpec, resolveCreateTaskProjectId } from '../tasks'
 import { buildPagesToolCallbacks } from '../pages/tool-callbacks'
+import { buildPrWatchToolCallbacks } from '../pr-watch/tool-callbacks'
+import { prEntryId } from '@craft-agent/shared/pr-watch'
+import { getPrAutoFixMonitor, getPrWatchRegistry } from '../handlers/rpc/pr-watch'
 import { buildDecisionToolCallbacks } from '../decisions/tool-callbacks'
 import { isPagesEnabled } from '@craft-agent/shared/pages/capability'
 import { buildServersFromSources as buildServersFromSourcesShared } from '../sources/build-servers'
+import { buildMcpSourceToolCallbacks } from '../sources/mcp-source-tool-callbacks'
 import { ConfigWatcher, type ConfigWatcherCallbacks } from '@craft-agent/shared/config'
-import { getValidClaudeOAuthToken } from '@craft-agent/shared/auth'
-import { resolveAuthEnvVars } from '@craft-agent/shared/config'
 import { toolMetadataStore, getLastApiError } from '@craft-agent/shared/interceptor'
 import { isParentTaskTool } from '@craft-agent/shared/utils/toolNames'
+import { redactBrowserPasswordFills } from '@craft-agent/shared/agent'
 import { restoreFiles } from '@craft-agent/shared/utils/bundle-files'
 import { getCredentialManager } from '@craft-agent/shared/credentials'
 import { CraftMcpClient, McpClientPool, McpPoolServer } from '@craft-agent/shared/mcp'
-import { type Session, type SessionEvent, type FileAttachment, type SendMessageOptions, type UnreadSummary, type RemoteSessionTransferPayload, type ImportRemoteSessionTransferResult, RPC_CHANNELS, generateMessageId } from '@craft-agent/shared/protocol'
-import { messageToStored, storedToMessage, type ContentBadge, type Message, type StoredAttachment, type ToolDisplayMeta, type AnnotationMutationResult, type TokenUsage, type HeadroomRetrieveResult } from '@craft-agent/core/types'
-import { formatPathsToRelative, formatToolInputPaths, perf, encodeIconToDataUrlAsync, getEmojiIcon, resetSummarizationClient, resolveToolIcon, readFileAttachment, selectSpreadMessages, normalizePath } from '@craft-agent/shared/utils'
+import { type Session, type SessionEvent, type FileAttachment, type SendMessageOptions, type UnreadSummary, type RemoteSessionTransferPayload, type ImportRemoteSessionTransferResult, type BackgroundTaskOutput, type StopBackgroundTaskResult, type BoundPr, type PrMonitorState, type ProjectMoveEntry, type ProjectMoveResult, type SessionProjectState, RPC_CHANNELS, generateMessageId } from '@craft-agent/shared/protocol'
+import { launchOutputFile, readBackgroundTaskOutput } from './background-task-output'
+import { messageToStored, storedToMessage, withoutRetractedMessages, type ContentBadge, type Message, type StoredAttachment, type ToolDisplayMeta, type AnnotationMutationResult, type TokenUsage, type HeadroomRetrieveResult } from '@craft-agent/core/types'
+import { formatPathsToRelative, formatToolInputPaths, perf, encodeIconToDataUrlAsync, getEmojiIcon, resetSummarizationClient, resolveToolIcon, readFileAttachment, selectSpreadMessages, normalizePath, mapWithConcurrency } from '@craft-agent/shared/utils'
 import { loadAllSkills, loadSkillBySlug, invalidateSkillsCache, type LoadedSkill } from '@craft-agent/shared/skills'
 import { invalidateContextFileCache } from '@craft-agent/shared/prompts/system'
 import { getToolIconsDir, getMiniModel } from '@craft-agent/shared/config'
@@ -123,14 +129,13 @@ import {
 } from './context-threshold-watch.ts'
 import type { SummarizeCallback } from '@craft-agent/shared/sources'
 import { type ThinkingLevel, DEFAULT_THINKING_LEVEL, normalizeThinkingLevel } from '@craft-agent/shared/agent/thinking-levels'
-import { evaluateAutoLabels, autoLabelMatchToEntry, type AutoLabelMatch } from '@craft-agent/shared/labels/auto'
+import { evaluateAutoLabels, autoLabelMatchToEntry, newAutoLabelEntries, type AutoLabelMatch } from '@craft-agent/shared/labels/auto'
 import { listLabels, loadLabelConfig, isValidLabelId } from '@craft-agent/shared/labels/storage'
-// The pending-plan-bearing reader is deliberately off the sessions barrel: it
-// carries `draftInputSnapshot` (unsent user text), and the host's startup
-// hydration is the only caller that may hold it. See sessions/internal.ts.
-import { readSessionHeader } from '@craft-agent/shared/sessions'
-import { listSessionsWithPendingPlan as listStoredSessions } from '@craft-agent/shared/sessions/internal'
-import { extractLabelId, resolveSessionLabels, findTaskItemLabelId, type LabelConfig } from '@craft-agent/shared/labels'
+// Startup hydration needs `pendingPlanExecution` (incl. draftInputSnapshot), so it
+// asks for it by name through the off-barrel internal seam (SUV-0066). The barrel's
+// `listSessionsAsync` strips it at runtime.
+import { listSessionsWithPendingPlanAsync as listStoredSessionsAsync } from '@craft-agent/shared/sessions/internal'
+import { extractLabelId, resolveSessionLabels, findTaskItemLabelId, LabelEntrySet, canonicalizeSessionLabels, foldsValueCase, type LabelConfig } from '@craft-agent/shared/labels'
 import { ensureLabelsExist, ensureTaskItemLabel } from '@craft-agent/shared/labels/crud'
 import { loadStatusConfig } from '@craft-agent/shared/statuses/storage'
 import { pageCallbackRefusal, type PageCallbackRefusalCode } from './page-callback-guards.ts'
@@ -193,11 +198,24 @@ interface PageCallbackDeliverySeam {
   onDurabilityResolved: (durable: boolean) => void
 }
 
-/** What `sendMessage` actually accepts: the wire shape plus the internal seam. */
-type SendMessageInternalOptions = SendMessageOptions & { pageCallback?: PageCallbackDeliverySeam }
+/**
+ * Internal: told when this send's turn ends in an error (setup failure or a
+ * chat error), the same moment the `error` event is emitted. Exists because a
+ * setup failure resolves `sendMessage` rather than rejecting it (upstream's
+ * no-throw contract), so a caller that inferred success from the resolve
+ * recorded failed runs as clean. Use {@link SessionManager.sendMessageWithOutcome}
+ * rather than setting this directly.
+ */
+type SendFailureSeam = { onTurnFailed?: (error: string) => void }
+
+/** What `sendMessage` actually accepts: the wire shape plus the internal seams. */
+type SendMessageInternalOptions = SendMessageOptions & { pageCallback?: PageCallbackDeliverySeam } & SendFailureSeam
+
+/** Outcome of {@link SessionManager.sendMessageWithOutcome}. */
+export type SendMessageOutcome = { ok: true } | { ok: false; error: string }
 
 /**
- * Drop the internal seam before options are stored or replayed.
+ * Drop the internal seams before options are stored or replayed.
  *
  * Assignability alone would not protect this: `SendMessageInternalOptions`
  * extends `SendMessageOptions`, so TypeScript accepts it wherever the wire
@@ -205,8 +223,8 @@ type SendMessageInternalOptions = SendMessageOptions & { pageCallback?: PageCall
  * to be an action, not a type.
  */
 function toPersistableSendOptions(options?: SendMessageInternalOptions): SendMessageOptions | undefined {
-  if (!options || !('pageCallback' in options)) return options
-  const { pageCallback: _internal, ...wire } = options
+  if (!options || (!('pageCallback' in options) && !('onTurnFailed' in options))) return options
+  const { pageCallback: _internal, onTurnFailed: _failure, ...wire } = options
   return wire
 }
 import {
@@ -217,7 +235,7 @@ import {
   mayCloseSession,
   describeOrigin,
 } from '@craft-agent/shared/statuses'
-import { AutomationSystem, createPromptHistoryEntry, createOutcomeHistoryEntry, appendAutomationHistoryEntry, runOnFailureActions, checkStatusAction, checkContextAction, sessionActionOutcome, resolveWorkspaceSessionTarget, type WorkspaceSessionLookup, type AutomationSystemMetadataSnapshot, type PendingPrompt } from '@craft-agent/shared/automations'
+import { AutomationSystem, createPromptHistoryEntry, createOutcomeHistoryEntry, appendAutomationHistoryEntry, runOnFailureActions, checkStatusAction, checkContextAction, sessionActionOutcome, resolveLoadedWorkspaceSessionTarget, type WorkspaceSessionLookup, type AutomationSystemMetadataSnapshot, type PendingPrompt } from '@craft-agent/shared/automations'
 import type { PromptAction as AutomationPromptAction, PendingSessionAction, AutomationCause, SessionActionSkip, ContextActionRejection } from '@craft-agent/shared/automations'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, buildRuntimeEnvelope, filterAttachmentsForModelInput } from './runtime-config'
 import { evaluateSemanticLabelsForMessage } from '../decisions/semantic-labels'
@@ -230,11 +248,16 @@ import { isDecisionFeatureActive, type DecisionLayerFeature, type DecisionResult
 import { setLargeResultFilter } from '@craft-agent/shared/utils'
 import { buildLargeResultFilter, finishLargeResultExcerpts, noteLargeResultFileUse } from '../decisions/large-results'
 import { buildGuardedModeCheck } from '../decisions/guarded-mode'
+import { buildSubagentModelPicker } from '../decisions/subagent-models'
 import { assessPermissionRisks } from '../decisions/permission-risks'
 import { checkAutomationCondition } from '../decisions/automation-condition'
 import { validateArchiveTarget } from './archive-guards'
 import { isBrowserWindowVisibleToSession, pickImplicitLifecycleTarget } from './browser-popup-visibility'
 import { shareApiBase } from './share-target'
+import { spawnedSessionOptions, spawnRequestError } from './spawn-options'
+import { planProjectMove, type ProjectChange, type ProjectMoveNode } from './project-move'
+import { runGit } from '../services/git'
+import { addTurnUsage, branchStartTotals, type BranchParent } from './turn-usage'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@craft-agent/server-core/domain'
@@ -313,6 +336,9 @@ const MAX_ANNOTATION_JSON_BYTES = 32 * 1024
 // are ignored, so the watcher does not roll back the in-memory mutation we
 // just persisted. See onSessionMetadataChange.
 const METADATA_WRITE_GUARD_MS = 5000
+
+/** Chats a project move saves at once: a bulk move of a few hundred finishes well inside an RPC timeout. */
+const PROJECT_MOVE_WRITE_CONCURRENCY = 4
 
 /**
  * How long shutdown waits for aborted turns to finish tearing down.
@@ -843,6 +869,8 @@ interface RunningBackgroundTask {
   untracked?: boolean
   /** The session's own task, but its launch was not seen: the start time is unknown. */
   startUnknown?: boolean
+  /** The user stopped it from its chip: its `stopped` completion is expected, so it wakes nothing. */
+  stopRequestedAt?: number
 }
 
 interface ManagedSession {
@@ -908,6 +936,8 @@ interface ManagedSession {
     contextWindow?: number
     /** Current occupancy, separate from cumulative/billable counters. */
     contextUsage?: ContextUsageSnapshot
+    /** Backend running totals already counted into costUsd/outputTokens (see `addTurnUsage`). */
+    lastRunningTotals?: { costUsd: number; outputTokens: number }
   }
   // Session status (user-controlled) - determines open vs closed
   // Dynamic status ID referencing workspace status config
@@ -926,6 +956,7 @@ interface ManagedSession {
   labels?: string[]
   // Workspace-scoped project binding (undefined = unbound)
   projectId?: string
+  projectOverride?: true
   // Parent session id — when set, this session is a subtask of the parent (undefined = top-level task)
   parentSessionId?: string
   // Kanban board column id ('todo' | 'in-progress' | 'done'); independent of sessionStatus
@@ -940,6 +971,8 @@ interface ManagedSession {
   taskNodeCount?: number
   // Tasks Conductor: hidden generate-time orchestrator awaiting validated adoption (off the board)
   taskDraft?: boolean
+  // Tasks Conductor: fingerprint of the task context last sent to this task session's agent
+  taskContextFingerprint?: string
   // Working directory for this session (used by agent for bash commands)
   workingDirectory?: string
   // SDK cwd for session storage - set once at creation, never changes.
@@ -962,6 +995,12 @@ interface ManagedSession {
   thinkingLevel?: ThinkingLevel
   // Anthropic fast mode for this session (sticky per session, capability-gated)
   fastMode?: boolean
+  // Coding mode: lean coding prompt + session-tool profile (fixed once the session has messages)
+  codingMode?: boolean
+  // Coding mode: PRs pinned to this session (chat-header PR carousel; see pr_bind / pr_unbind)
+  boundPrs?: BoundPr[]
+  // Coding mode: per-PR monitor state (auto-fix toggle + what it last acted on), keyed by PR id
+  prMonitors?: Record<string, PrMonitorState>
   // System prompt preset for mini agents ('default' | 'mini')
   systemPromptPreset?: 'default' | 'mini' | string
   // Role/type of the last message (for badge display without loading messages)
@@ -1001,11 +1040,15 @@ interface ManagedSession {
     /** Mid-turn messages: the pending continuation check that may set `mergeWith`. */
     continuationCheck?: Promise<void>
   }>
+  /**
+   * Replays of the queue that are due but haven't claimed the session yet (see
+   * `reserveQueueReplay`). While there is one, a message sent to the idle session is queued behind
+   * the queued messages instead of starting a turn ahead of them.
+   */
+  pendingQueueReplays?: number
   // Original host payloads for backends that can return undelivered text steers.
   // Runtime-only; Pi's native steering does not opt into an acknowledgement protocol.
   acceptedSteers?: Map<string, ManagedSession['messageQueue'][number]>
-  // Map of shellId -> command for killing background shells
-  backgroundShellCommands: Map<string, string>
   // Map of taskId -> output info for background task results
   backgroundTaskOutputs: Map<string, { outputFile: string; summary: string; status: string; completedAt: number }>
   // Registry of background tasks (running + recently-terminal) for this session.
@@ -1106,6 +1149,9 @@ interface ManagedSession {
   transferredSessionSummary?: string
   // Whether the transferred-session summary has already been injected.
   transferredSessionSummaryApplied?: boolean
+  // Continued from another session: its summary is still being generated (continueSessionInNewSession).
+  // The first turn waits for it, at most HANDOFF_SUMMARY_WAIT_MS. Not persisted.
+  pendingHandoffSummary?: Promise<void>
   // Token refresh manager for OAuth token refresh with rate limiting
   tokenRefreshManager: TokenRefreshManager
   // Metadata for sessions created by automations
@@ -1198,9 +1244,18 @@ interface ManagedSession {
   turnSteers?: string[]
   /** Thinking level adaptive thinking chose for the current request; an auto-retry keeps it. */
   turnThinkingOverride?: ThinkingLevel | null
-  /** Suggestion hint kept across an authentication retry. */
+  /**
+   * The current request began with a message the user sent, not an app-generated hidden one (a
+   * background-task wake-up). Source-activation and auth retries keep it.
+   */
+  turnFromUser?: boolean
+  /** Suggestion hint sent with the current request; an auth retry sends it again. */
   turnSuggestionHint?: string | null
-  /** The last rated turn's decision for a correction follow-up. */
+  /** Task context sent with the current request; an auth retry sends it again. */
+  turnTaskContext?: string | null
+  /** Fingerprint of `turnTaskContext`, committed to `taskContextFingerprint` once the turn reaches the model. */
+  turnTaskContextFingerprint?: string | null
+  /** Adaptive thinking's answer for the last user turn, for the next turn's `corrected`/`accepted` follow-up. */
   thinkingTrace?: DecisionResult
   /** Suggestions answer for the current request and the candidates it used, for the follow-up line. */
   suggestionTrace?: { trace: SuggestionTrace; used: Set<string> }
@@ -1380,6 +1435,17 @@ export function isAttendedSession(managed: ManagedSession): boolean {
 }
 
 /**
+ * Whether the session's conversation has started. The agent's system prompt is fixed from then on
+ * (Claude pins it per SDK session), so per-session settings that shape it,
+ * like coding mode, can only change before this.
+ */
+export function hasConversationStarted(managed: Pick<ManagedSession, 'sdkSessionId' | 'messageCount' | 'messages'>): boolean {
+  return !!managed.sdkSessionId
+    || (managed.messageCount ?? 0) > 0
+    || managed.messages.some(m => m.role === 'user')
+}
+
+/**
  * Create a ManagedSession from any session-like source (SessionMetadata, SessionConfig, StoredSession).
  * Spreads all matching fields from the source so new persistent fields automatically propagate.
  * Runtime-only fields get sensible defaults.
@@ -1422,7 +1488,6 @@ export function createManagedSession(
     processingGeneration: 0,
     isFlagged: (s.isFlagged ?? false) as boolean,
     messageQueue: [],
-    backgroundShellCommands: new Map(),
     backgroundTaskOutputs: new Map(),
     backgroundTaskRegistry: new Map(),
     messagesLoaded: false,
@@ -1465,6 +1530,17 @@ const DEFAULT_TOKEN_USAGE = {
   contextTokens: 0, costUsd: 0,
 }
 
+/** Two bound PRs are the same pin when their host/owner/repo/number match (case-insensitive). */
+function sameBoundPr(
+  a: { host: string; owner: string; repo: string; number: number },
+  b: { host: string; owner: string; repo: string; number: number },
+): boolean {
+  return a.number === b.number
+    && a.host.toLowerCase() === b.host.toLowerCase()
+    && a.owner.toLowerCase() === b.owner.toLowerCase()
+    && a.repo.toLowerCase() === b.repo.toLowerCase()
+}
+
 /**
  * Convert a ManagedSession to a renderer-side Session object.
  * Uses pickSessionFields() for persistent fields so new fields propagate automatically.
@@ -1499,6 +1575,8 @@ function managedToSession(m: ManagedSession, overrides?: Partial<Session>): Sess
     isProcessing: m.isProcessing,
     sessionFolderPath: getSessionStoragePath(m.workspace.rootPath, m.id),
     supportsBranching: resolveSupportsBranching(m),
+    // The source's session folder is named by its id
+    branchFromSessionId: m.branchFromSessionPath ? basename(m.branchFromSessionPath) : undefined,
     ...overrides,
   } as Session
 }
@@ -1506,9 +1584,33 @@ function managedToSession(m: ManagedSession, overrides?: Partial<Session>): Sess
 // Performance: Batch IPC delta events to reduce renderer load
 const DELTA_BATCH_INTERVAL_MS = 50  // Flush batched deltas every 50ms
 
+/**
+ * How long the first turn of a session continued from another one (Coding mode switch) waits for
+ * the earlier conversation's summary, which is generated in the background (a few seconds).
+ */
+const HANDOFF_SUMMARY_WAIT_MS = 30_000
+
 interface PendingDelta {
   delta: string
   turnId?: string
+}
+
+/** A place in a session's admission order (see `SessionManager.sendMessage`). */
+interface AdmissionSlot {
+  /** Resolves once every earlier send to the session is admitted. */
+  ready: Promise<void>
+  /** Lets the next send in (idempotent); it still waits for the earlier sends. */
+  release: () => void
+}
+
+/** Frame an app-generated message the agent receives as a user turn, so it is not mistaken for the user. */
+export function labelSystemNotice(text: string): string {
+  return [
+    '<system-notification>',
+    'Sent by Craft Agents automatically, not typed by the user. It is not a reply to, or approval of, anything you asked.',
+    text,
+    '</system-notification>',
+  ].join('\n')
 }
 
 /**
@@ -1517,17 +1619,25 @@ interface PendingDelta {
  * Emitted once per turn from `onProcessingStopped` when the session's message
  * queue is empty (i.e. true completion, not a hand-off between queued turns),
  * carrying the stop `reason`. This is an internal, side-effect-free seam — it is
- * NOT a renderer event and NOT exposed to agents. The Conductor maps the reason
- * onto a node run-state: complete→done, error/timeout→failed, interrupted→cancelled.
+ * NOT a renderer event and NOT exposed to agents. A turn the user stopped is
+ * `interrupted` (or `timeout` when it did not drain), never `complete`.
  */
 export interface SessionCompletionEvent {
   sessionId: string
   workspaceId: string
   reason: 'complete' | 'interrupted' | 'error' | 'timeout'
-  /** The final (non-intermediate) assistant message id for this turn, if any. */
+  /** The final (non-intermediate) assistant message this turn produced, if any. */
   finalMessageId?: string
-  /** Convenience copy of the final assistant message text (same as getSessionFinalText). */
+  /** That message's text. Absent when the turn produced none: never an earlier turn's reply. */
   finalText?: string
+  /**
+   * Background agents and Workflows the session launched that are still running after the turn.
+   * Their completion wakes the session for another turn, so the work is not finished yet.
+   * Background shells and other tasks (Monitor...) are not counted: they may never end.
+   */
+  backgroundWorkRunning?: number
+  /** The turn answered a message the user sent; false for an app-generated one (a background-task wake-up). */
+  fromUser?: boolean
   /** The session's cumulative token usage, so the Conductor can meter token_budget without re-fetching. */
   tokenUsage?: TokenUsage
 }
@@ -1555,14 +1665,17 @@ export function resolveMidStreamDeliveryOutcome(
  * Whether a mid-stream text message should be steered into the live turn.
  * A manual compaction owns the turn without an agent loop to consume steers,
  * so the message is queued for replay after `complete` instead (OSS #1058).
+ * So is a message that arrives while the agent isn't streaming the turn (its setup, or its end):
+ * redirect() would abort an agent with nothing to abort, and the replay would be told the turn
+ * was interrupted.
  */
 export function shouldAttemptMidStreamSteer(
   behavior: MidStreamBehavior,
   textOnly: boolean,
-  agent: { isCompactionInFlight?: () => boolean } | null | undefined,
+  agent: { isCompactionInFlight?: () => boolean; canSteerNow?: () => boolean } | null | undefined,
 ): boolean {
   if (behavior !== 'steer' || !textOnly || !agent) return false
-  return agent.isCompactionInFlight?.() !== true
+  return agent.isCompactionInFlight?.() !== true && agent.canSteerNow?.() !== false
 }
 
 /**
@@ -1592,6 +1705,8 @@ export function canSteerTextPayload(
 
 export class SessionManager implements ISessionManager {
   private sessions: Map<string, ManagedSession> = new Map()
+  /** Test seam for HANDOFF_SUMMARY_WAIT_MS. */
+  private handoffSummaryWaitMs = HANDOFF_SUMMARY_WAIT_MS
   // Delta batching for performance - reduces IPC events from 50+/sec to ~20/sec
   private pendingDeltas: Map<string, PendingDelta> = new Map()
   private deltaFlushTimers: Map<string, NodeJS.Timeout> = new Map()
@@ -1642,10 +1757,13 @@ export class SessionManager implements ISessionManager {
    * marked as unread when assistant completes - if user is viewing it, don't mark unread.
    */
   private activeViewingSession: Map<string, string> = new Map()
-  /** Coordinates startup initialization waiters from IPC handlers. */
+  /** Coordinates fast-path startup waiters (auth, config watchers). Resolves
+   *  before sessions are loaded so the first window can open. */
   private initGate = new InitGate()
-  // O(1) index: taskId → sessionId for background task output lookup (avoids O(n) session scan)
-  private taskOutputIndex: Map<string, string> = new Map()
+  /** Coordinates waiters for the background session-disk load, which runs off
+   *  the critical path (so cloud-evicted files can't block the first window —
+   *  craft-agents#1113). List endpoints await this via waitForSessionsLoaded. */
+  private sessionsGate = new InitGate()
   /**
    * WS2 keep-alive flag (default ON, opt-out via `CRAFT_KEEP_BG_AGENTS_ALIVE=0`).
    * When true, a persistent streaming query keeps the subprocess alive across
@@ -1689,6 +1807,11 @@ export class SessionManager implements ISessionManager {
    * subprocess can race the resulting `chat` against the still-pending update.
    */
   private agentRefreshLocks: Map<string, Promise<void>> = new Map()
+  /**
+   * Tail of each session's admission chain: sends to one session are admitted one at a time, each
+   * until it is queued, steered or has started its turn (see `sendMessage`).
+   */
+  private admissionTails: Map<string, Promise<void>> = new Map()
   /** Monotonic clock to ensure strictly increasing message timestamps */
   private lastTimestamp = 0
 
@@ -1807,10 +1930,13 @@ export class SessionManager implements ISessionManager {
     }
 
     // Process queue when session becomes active (will be triggered by first message or interaction)
-    // Use setImmediate to avoid blocking the load and allow session state to settle
+    // Use setImmediate to avoid blocking the load and allow session state to settle. Due now, so
+    // a send that triggered this load is queued behind the recovered messages (upstream replay
+    // reservation).
     if (!managed.isProcessing && managed.messageQueue.length > 0) {
+      const releaseReplay = this.reserveQueueReplay(managed)
       setImmediate(() => {
-        this.processNextQueuedMessage(managed.id)
+        this.processNextQueuedMessage(managed.id, releaseReplay)
       })
     }
   }
@@ -1878,14 +2004,14 @@ export class SessionManager implements ISessionManager {
 
   /**
    * Merge auto-label matches into the session's labels (valued entries as `id::value`,
-   * plain ones as the bare id), persist and broadcast when anything changed.
+   * plain ones as the bare id), persist and broadcast when anything changed. Labels the
+   * session already has by meaning are skipped (`newAutoLabelEntries`), so case variants
+   * and legacy `bug::bug` entries never pile up or fire LabelAdd again.
    */
-  private applyAutoLabelMatches(managed: ManagedSession, matches: AutoLabelMatch[]): void {
+  private applyAutoLabelMatches(managed: ManagedSession, matches: AutoLabelMatch[], labelTree: LabelConfig[]): void {
     if (matches.length === 0) return
     const existingLabels = managed.labels ?? []
-    const newEntries = matches
-      .map(autoLabelMatchToEntry)
-      .filter((entry, index, all) => !existingLabels.includes(entry) && all.indexOf(entry) === index)
+    const newEntries = newAutoLabelEntries(existingLabels, matches, labelTree)
     if (newEntries.length === 0) return
     managed.labels = [...existingLabels, ...newEntries]
     this.persistSession(managed)
@@ -1904,19 +2030,20 @@ export class SessionManager implements ISessionManager {
    * user removed during the round trip is not re-added. Never throws.
    */
   private async applySemanticAutoLabels(managed: ManagedSession, message: string, labelTree: LabelConfig[]): Promise<void> {
-    const labelsAtDispatch = new Set(managed.labels ?? [])
+    const labelsAtDispatch = [...(managed.labels ?? [])]
     try {
       await Promise.resolve()
       const matches = await evaluateSemanticLabelsForMessage(message, labelTree, {
         sessionId: managed.id,
-        existingEntries: [...labelsAtDispatch],
+        existingEntries: labelsAtDispatch,
         log: (line) => sessionLog.info(line),
       })
       if (this.shuttingDown || matches.length === 0) return
       if (this.sessions.get(managed.id) !== managed) return
       // Present at dispatch → either still present (dedupe) or removed by the user since (respect it).
-      const fresh = matches.filter(m => !labelsAtDispatch.has(autoLabelMatchToEntry(m)))
-      this.applyAutoLabelMatches(managed, fresh)
+      const atDispatch = new LabelEntrySet(labelsAtDispatch, foldsValueCase(labelTree))
+      const fresh = matches.filter(m => !atDispatch.has(autoLabelMatchToEntry(m)))
+      this.applyAutoLabelMatches(managed, fresh, labelTree)
     } catch (e) {
       sessionLog.warn(`Semantic auto-label evaluation failed for session ${managed.id}:`, e)
     }
@@ -2212,13 +2339,19 @@ export class SessionManager implements ISessionManager {
     managed.thinkingTrace = undefined
     const log = (line: string) => sessionLog.info(line)
     const interactive = !managed.hidden && managed.systemPromptPreset !== 'mini'
+    // A caller-chosen level for this turn wins and is kept for its retries (see the branch above).
+    const explicitThinking = options?.thinkingLevel ?? null
     // Slash commands are instructions to the app, and hidden messages (background-task nudges) are
     // the app's own: neither is a request to rate, so they run at the session level.
-    const rateThinking = interactive && !options?.hidden && !message.trim().startsWith('/') && this.decisionFeatureActive('adaptiveThinking')
+    const rateThinking = !explicitThinking && interactive && !options?.hidden && !message.trim().startsWith('/') && this.decisionFeatureActive('adaptiveThinking')
     const suggest = interactive && !managed.taskRunId && !managed.taskSlug
       && this.decisionFeatureActive('suggestions') && wantsSuggestion(message, options)
     // Nothing to ask: the caller skips the await entirely.
-    if (!rateThinking && !suggest) return null
+    if (!rateThinking && !suggest) {
+      if (!explicitThinking) return null
+      managed.turnThinkingOverride = explicitThinking
+      return Promise.resolve({ thinkingOverride: explicitThinking, suggestionHint: null })
+    }
 
     // Adaptive thinking: a lower level for a simple turn, never above the session's. It reads the
     // message with the end of the previous reply and the attachments' names (never their content).
@@ -2238,7 +2371,7 @@ export class SessionManager implements ISessionManager {
             sessionLog.warn(`[adaptive-thinking] Check failed for session ${managed.id}:`, e)
             return null
           })
-      : Promise.resolve(null)
+      : Promise.resolve(explicitThinking)
 
     // Suggestions: point the agent at a skill or usable inactive source the message plainly needs.
     const suggestion = suggest
@@ -2266,6 +2399,74 @@ export class SessionManager implements ISessionManager {
       managed.turnSuggestionHint = suggestionHint
       return { thinkingOverride, suggestionHint }
     })
+  }
+
+  /**
+   * The task context a task's own session sends with this turn: its spec from task.yaml, once and
+   * again whenever the spec changes (`taskContextFingerprint`). The session has no messages until a
+   * run's verification, so without it "do the task" reached an agent that had never seen the goal.
+   * Subtask sessions get their prompt as their first message instead. An auth retry re-sends what
+   * the rejected attempt carried. `null` = nothing to send. Taking it does not mark it sent:
+   * `commitTaskSessionContext` does, once the agent hands the turn to the model, so a turn that
+   * ends before that (a skill mention that does not resolve) leaves it for the next turn.
+   */
+  private takeTaskSessionContext(managed: ManagedSession, authRetry?: boolean): string | null {
+    if (authRetry) return managed.turnTaskContext ?? null
+    managed.turnTaskContext = null
+    managed.turnTaskContextFingerprint = null
+    if (!managed.taskSlug || managed.parentSessionId) return null
+    const workspaceRoot = managed.workspace.rootPath
+    let spec: TaskSpec | undefined
+    try {
+      spec = loadTaskSpec(workspaceRoot, managed.taskSlug)?.spec
+    } catch (e) {
+      sessionLog.warn(`[task-context] Could not read task "${managed.taskSlug}" for session ${managed.id}:`, e)
+    }
+    if (!spec) return null
+    const context = buildTaskSessionContext(spec, taskYamlPath(workspaceRoot, managed.taskSlug))
+    const fingerprint = createHash('sha256').update(context).digest('hex').slice(0, 16)
+    if (managed.taskContextFingerprint === fingerprint) return null
+    managed.turnTaskContext = context
+    managed.turnTaskContextFingerprint = fingerprint
+    sessionLog.info(`[task-context] Sending task "${managed.taskSlug}" with this turn of session ${managed.id}`)
+    return context
+  }
+
+  /** The turn carrying the task context reached the model: do not send that context again. */
+  private commitTaskSessionContext(managed: ManagedSession): void {
+    const fingerprint = managed.turnTaskContextFingerprint
+    if (!fingerprint || managed.taskContextFingerprint === fingerprint) return
+    managed.taskContextFingerprint = fingerprint
+    this.persistSession(managed)
+  }
+
+  /**
+   * What `get_session_info` reports about a session's task: the spec's path, the subtask (DAG
+   * node) the session runs, and the task's content so another session can work on a backlog item.
+   */
+  private taskInfoForSession(session: ManagedSession): SessionTaskInfo | undefined {
+    const slug = session.taskSlug
+    if (!slug) return undefined
+    const workspaceRoot = session.workspace.rootPath
+    let spec: TaskSpec | undefined
+    try {
+      spec = loadTaskSpec(workspaceRoot, slug)?.spec
+    } catch (e) {
+      sessionLog.warn(`[task-context] Could not read task "${slug}" for session ${session.id}:`, e)
+    }
+    return {
+      slug,
+      specPath: taskYamlPath(workspaceRoot, slug),
+      ...(session.parentSessionId && session.taskNodeId ? { nodeId: session.taskNodeId } : {}),
+      ...(spec
+        ? {
+            title: spec.title,
+            goal: spec.goal,
+            ...(spec.acceptance_criteria ? { acceptanceCriteria: spec.acceptance_criteria } : {}),
+            subtasks: taskSubtasks(spec),
+          }
+        : {}),
+    }
   }
 
   /**
@@ -2331,10 +2532,37 @@ export class SessionManager implements ISessionManager {
     }
   }
 
-  /** Wait until initialize() has completed (sessions loaded from disk).
-   *  Resolves immediately if already initialized. */
+  /** Wait until the fast path of initialize() has completed (migrations, auth,
+   *  config watchers). Sessions may still be loading from disk in the
+   *  background — use waitForSessionsLoaded() when you need the session map.
+   *  Resolves immediately once settled. */
   waitForInit(): Promise<void> {
     return this.initGate.wait()
+  }
+
+  /** Wait until the background disk load has populated the in-memory session
+   *  map (or failed). List endpoints (getSessions, unread, badge) await this so
+   *  they never return an empty list mid-startup. Resolves immediately once
+   *  settled; rejects only if the fast-path init itself failed. */
+  waitForSessionsLoaded(): Promise<void> {
+    return this.sessionsGate.wait()
+  }
+
+  /** Set when initialize() starts; the background session load follows it. */
+  private sessionsLoadStarted = false
+
+  /**
+   * For lookups that read the session map by id (webhook and app-event session
+   * actions, Page callbacks, sends to an existing session). Waits for the
+   * background startup load when one is in progress, so a session that exists
+   * on disk is not reported as not found in the window after initialize()
+   * returns. Resolves at once when no load was ever started (an instance that
+   * was never initialized) and never rejects: a failed load leaves the lookup
+   * to answer from whatever the map holds, as before.
+   */
+  whenSessionsLoaded(): Promise<void> {
+    if (!this.sessionsLoadStarted) return Promise.resolve()
+    return this.sessionsGate.wait().catch(() => {})
   }
 
   /**
@@ -2539,6 +2767,14 @@ export class SessionManager implements ISessionManager {
         this.adminRememberApprovals.delete(key)
       }
     }
+  }
+
+  /**
+   * Tell every client a permission prompt was answered, so the others (other windows, the WebUI,
+   * chat bindings) drop it. Prompts dropped before they were shown, or with their session, need none.
+   */
+  private emitPermissionResolved(managed: ManagedSession, requestId: string, allowed: boolean): void {
+    this.sendEvent({ type: 'permission_resolved', sessionId: managed.id, requestId, allowed }, managed.workspace.id)
   }
 
   private clearPendingPermissionRequestsForSession(sessionId: string): void {
@@ -2801,12 +3037,13 @@ export class SessionManager implements ISessionManager {
     const sessionId = managed.id
     let changed = false
 
-    // Labels
+    // Labels (canonical form: a stale writer's `bug::Bug` must not resurface)
+    const headerLabels = this.canonicalLabels(managed.workspace.rootPath, header.labels)
     const oldLabels = JSON.stringify(managed.labels ?? [])
-    const newLabels = JSON.stringify(header.labels ?? [])
+    const newLabels = JSON.stringify(headerLabels ?? [])
     if (oldLabels !== newLabels) {
-      managed.labels = header.labels
-      this.sendEvent({ type: 'labels_changed', sessionId, labels: header.labels ?? [] }, managed.workspace.id)
+      managed.labels = headerLabels
+      this.sendEvent({ type: 'labels_changed', sessionId, labels: headerLabels ?? [] }, managed.workspace.id)
       changed = true
     }
 
@@ -2837,6 +3074,11 @@ export class SessionManager implements ISessionManager {
     // Project binding (no dedicated event today — handled via metaChanged broadcast)
     if (managed.projectId !== header.projectId) {
       managed.projectId = header.projectId
+      changed = true
+    }
+
+    if (managed.projectOverride !== header.projectOverride) {
+      managed.projectOverride = header.projectOverride
       changed = true
     }
 
@@ -2994,10 +3236,13 @@ export class SessionManager implements ISessionManager {
         const automationSystem = this.automationSystems.get(workspaceRootPath)
         if (automationSystem) {
           const result = automationSystem.reloadConfig()
-          if (result.errors.length === 0) {
-            sessionLog.info(`Reloaded ${result.automationCount} automations for workspace ${workspaceId}`)
-          } else {
+          if (!result.success) {
             sessionLog.error(`Failed to reload automations for workspace ${workspaceId}:`, result.errors)
+          } else if (result.errors.length > 0) {
+            // Loaded; only these entries were skipped (invalid) or will never fire.
+            sessionLog.warn(`Reloaded ${result.automationCount} automations for workspace ${workspaceId}; some will not run:`, result.errors)
+          } else {
+            sessionLog.info(`Reloaded ${result.automationCount} automations for workspace ${workspaceId}`)
           }
         }
         // Notify renderer to re-read automations.json
@@ -3234,58 +3479,25 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Reinitialize authentication environment variables.
-   * Call this after onboarding or settings changes to pick up new credentials.
+   * Pick up new credentials: at startup, and after onboarding or a settings change (SETUP passes
+   * the slug of the connection whose credentials changed).
    *
-   * SECURITY NOTE: These env vars are propagated to the SDK subprocess via options.ts.
-   * Bun's automatic .env loading is disabled in the subprocess (--env-file=/dev/null)
-   * to prevent a user's project .env from injecting ANTHROPIC_API_KEY and overriding
-   * OAuth auth — Claude Code prioritizes API key over OAuth token when both are set.
-   * See: https://github.com/lukilabs/craft-agents-oss/issues/39
-   */
-  /**
-   * Reinitialize authentication environment variables.
+   * Connection credentials never go into process.env, which every process the app starts
+   * inherits (the Pi subprocess and the shell commands its agent runs among them). Each Claude
+   * agent resolves its own connection's credentials in postInit and starts its CLIs with only
+   * those (`buildClaudeSubprocessEnv`); a Pi agent sends its own to its subprocess.
    *
-   * Uses the default LLM connection to determine which credentials to set.
-   *
-   * @param connectionSlug - Optional connection slug to use (overrides default)
+   * @param connectionSlug - The connection whose credentials changed, if any
    */
   async reinitializeAuth(connectionSlug?: string): Promise<void> {
     try {
-      const manager = getCredentialManager()
+      // Running agents on the connection keep what their postInit resolved, and a Claude agent's
+      // CLIs start with that: resolve it again.
+      if (connectionSlug) await this.reresolveAgentCredentials(connectionSlug)
 
-      // Get the connection to use (explicit parameter or default)
-      const slug = connectionSlug || getDefaultLlmConnection()
-      if (!slug) {
-        sessionLog.warn('No LLM connection slug available for reinitializeAuth')
-      }
-      const connection = slug ? getLlmConnection(slug) : null
-
-      // Restore managed auth env vars to their baseline before applying this connection.
+      // The auth variables Craft manages back at the values the app started with, minus the
+      // shell's Claude Bedrock-routing switches, which must never reach a Claude CLI.
       resetManagedAnthropicAuthEnvVars()
-
-      if (!connection) {
-        sessionLog.error(`No LLM connection found for slug: ${slug}`)
-        resetSummarizationClient()
-        return
-      }
-
-      sessionLog.info(`Reinitializing auth for connection: ${slug} (${connection.authType})`)
-
-      // Resolve auth env vars via shared utility (provider-agnostic)
-      const result = await resolveAuthEnvVars(connection, slug!, manager, getValidClaudeOAuthToken)
-
-      if (!result.success) {
-        sessionLog.error(`Auth resolution failed for ${slug}: ${result.warning}`)
-      } else {
-        // Apply resolved env vars to process.env
-        for (const [key, value] of Object.entries(result.envVars)) {
-          process.env[key] = value
-        }
-        sessionLog.info(`Auth env vars set for connection: ${slug}`)
-      }
-
-      // Reset cached summarization client so it picks up new credentials/base URL
       resetSummarizationClient()
     } catch (error) {
       sessionLog.error('Failed to reinitialize auth:', error)
@@ -3293,7 +3505,24 @@ export class SessionManager implements ISessionManager {
     }
   }
 
+  /**
+   * Run postInit again for the running agents on a connection, so their next title, completion or
+   * turn uses its new credentials. A keep-alive session's live CLI keeps the ones it started with
+   * until it restarts (a revoked credential ends in the auth retry, which recreates the agent).
+   */
+  private async reresolveAgentCredentials(connectionSlug: string): Promise<void> {
+    const agents = [...this.sessions.values()]
+      .filter(managed => managed.llmConnection === connectionSlug && managed.agent)
+      .map(managed => managed.agent!)
+    await Promise.all(agents.map(agent => agent.postInit().catch(error => {
+      sessionLog.warn(`Re-resolving credentials for ${connectionSlug} failed:`, error)
+    })))
+  }
+
   async initialize(): Promise<void> {
+    // From here a session load is pending until sessionsGate settles (ready, or
+    // failed on a fast-path error), so by-id lookups wait for it.
+    this.sessionsLoadStarted = true
     // Large tool results (decision model, toggle `largeResults`): the process-wide gate asks
     // whether a summary is needed before the summarization call; it no-ops while the toggle is off.
     setLargeResultFilter(buildLargeResultFilter({ log: (line) => sessionLog.info(line) }))
@@ -3311,7 +3540,7 @@ export class SessionManager implements ISessionManager {
       // This ensures credentials saved before LLM connections are available via the new system
       await migrateLegacyCredentials()
 
-      // Set up authentication environment variables (critical for SDK to work)
+      // Auth variables at their startup values (agents resolve their own credentials in postInit)
       await this.reinitializeAuth()
 
       // Eagerly activate ConfigWatcher + AutomationSystem for every workspace so
@@ -3323,17 +3552,16 @@ export class SessionManager implements ISessionManager {
         this.setupConfigWatcher(workspace.rootPath, workspace.id)
       }
 
-      // Load existing sessions from disk
-      this.loadSessionsFromDisk()
-
-      // Adopt task definitions published by producers outside the app (SUV-0034).
-      // Must run AFTER loadSessionsFromDisk — the bound-slug set is derived from it.
-      for (const workspace of workspaces) {
-        await this.reconcilePublishedTasks(workspace.id, workspace.rootPath)
-      }
-
-      // Signal that initialization is complete — IPC handlers waiting on initGate will proceed
+      // Signal fast-path readiness so the first window can open immediately.
+      // Session discovery (disk I/O that can block on cloud-evicted files) runs
+      // in the background behind sessionsGate — see loadSessionsFromDiskAsync.
+      // Published-task reconciliation (SUV-0034) runs inside that load, before
+      // sessionsGate settles, because the bound-slug set is derived from it.
       this.initGate.markReady()
+
+      // Load existing sessions from disk off the critical path. Fire-and-forget:
+      // it settles sessionsGate (ready) on its own; list handlers await that.
+      void this.loadSessionsFromDiskAsync()
 
       // Idle agent-runtime TTL sweep (PLAN-038). Started here rather than in
       // the constructor so directly-constructed test instances don't leak
@@ -3342,6 +3570,9 @@ export class SessionManager implements ISessionManager {
       this.idleSweepTimer.unref?.()
     } catch (error) {
       this.initGate.markFailed(error)
+      // The background load never starts on a fast-path failure, so settle its
+      // gate here too — otherwise list handlers would hang forever.
+      this.sessionsGate.markFailed(error)
       throw error
     }
   }
@@ -3422,72 +3653,128 @@ export class SessionManager implements ISessionManager {
     }
   }
 
-  // Load all existing sessions from disk into memory (metadata only - messages are lazy-loaded)
-  private loadSessionsFromDisk(): void {
+  /**
+   * Load all existing sessions from disk into memory (metadata only — messages
+   * are lazy-loaded). Runs off the critical path so a cloud-evicted session file
+   * can't block the first window (craft-agents#1113): listStoredSessionsAsync
+   * reads headers on the libuv threadpool and skips offloaded/unreadable files.
+   * Settles sessionsGate in `finally` so list handlers (getSessions, unread,
+   * badge) resolve against a populated map even if a workspace fails.
+   */
+  private async loadSessionsFromDiskAsync(): Promise<void> {
     try {
       const workspaces = getWorkspaces()
       let totalSessions = 0
-
-      // Iterate over each workspace and load its sessions
       for (const workspace of workspaces) {
-        const workspaceRootPath = workspace.rootPath
-        const sessionMetadata = listStoredSessions(workspaceRootPath)
-        // Load workspace config once per workspace for default working directory
-        const wsConfig = loadWorkspaceConfig(workspaceRootPath)
-        const wsDefaultWorkingDir = wsConfig?.defaults?.workingDirectory
+        totalSessions += this.ingestWorkspaceSessions(workspace, await listStoredSessionsAsync(workspace.rootPath))
+      }
+      sessionLog.info(`Loaded ${totalSessions} sessions from disk (metadata only, async)`)
 
-        for (const meta of sessionMetadata) {
-          // Create managed session from metadata only (messages lazy-loaded on demand)
-          // This dramatically reduces memory usage at startup - messages are loaded
-          // when getSession() is called for a specific session
-          const managed = createManagedSession(meta, workspace, {
-            // The header carries the session's explicit source selection (persisted at
-            // creation / by setSessionSources). Seed it now so the renderer's very first
-            // session list shows the right chips — sessions without one hydrate any legacy
-            // body value on message load (see hydrateMessagesForColdPersist).
-            enabledSourceSlugs: meta.enabledSourceSlugs,
-            workingDirectory: meta.workingDirectory ?? wsDefaultWorkingDir,
-          })
+      // Adopt task definitions published by producers outside the app (SUV-0034).
+      // Must run AFTER every workspace is ingested (the bound-slug set is derived
+      // from this.sessions) and BEFORE sessionsGate settles, so list handlers never
+      // see a board missing an adoptable card. Fail-soft per workspace.
+      for (const workspace of workspaces) {
+        await this.reconcilePublishedTasks(workspace.id, workspace.rootPath)
+      }
+    } catch (error) {
+      sessionLog.error('Failed to load sessions from disk (async):', error)
+    } finally {
+      // Idempotent: no-op if initialize() already markFailed'd on a fast-path error.
+      this.sessionsGate.markReady()
+    }
+  }
 
-          // Migration: clear orphaned llmConnection references (e.g., after connection was deleted)
-          if (managed.llmConnection) {
-            const conn = resolveSessionConnection(managed.llmConnection, undefined)
-            if (!conn) {
-              sessionLog.warn(`Session ${meta.id} has orphaned llmConnection "${managed.llmConnection}", clearing`)
-              managed.llmConnection = undefined
-              managed.connectionLocked = false
-            }
-          }
+  /**
+   * Hydrate in-memory ManagedSessions from one workspace's on-disk session
+   * metadata. Called per workspace by loadSessionsFromDiskAsync. Returns the
+   * number of sessions ingested.
+   */
+  private ingestWorkspaceSessions(workspace: Workspace, sessionMetadata: SessionMetadata[]): number {
+    const workspaceRootPath = workspace.rootPath
+    // Load workspace config once per workspace for default working directory
+    const wsConfig = loadWorkspaceConfig(workspaceRootPath)
+    const wsDefaultWorkingDir = wsConfig?.defaults?.workingDirectory
+    // Label tree once per workspace: stored labels are read in canonical form (canonicalLabels)
+    let labelTree: LabelConfig[] | undefined
+    try { labelTree = listLabels(workspaceRootPath) } catch (e) { sessionLog.warn(`Could not read labels for ${workspaceRootPath}:`, e) }
 
-          // Initialize mode-manager state for restored sessions even before agent creation.
-          // This keeps diagnostics/effective mode aligned with persisted session metadata.
-          setPermissionMode(meta.id, managed.permissionMode ?? 'ask', { changedBy: 'restore' })
-          if (managed.previousPermissionMode) {
-            hydratePreviousPermissionMode(meta.id, managed.previousPermissionMode)
-          }
+    let count = 0
+    for (const meta of sessionMetadata) {
+      // Create managed session from metadata only (messages lazy-loaded on demand)
+      // This dramatically reduces memory usage at startup - messages are loaded
+      // when getSession() is called for a specific session
+      const managed = createManagedSession(meta, workspace, {
+        // The header carries the session's explicit source selection (persisted at
+        // creation / by setSessionSources). Seed it now so the renderer's very first
+        // session list shows the right chips — sessions without one hydrate any legacy
+        // body value on message load (see hydrateMessagesForColdPersist).
+        enabledSourceSlugs: meta.enabledSourceSlugs,
+        workingDirectory: meta.workingDirectory ?? wsDefaultWorkingDir,
+      })
 
-          this.sessions.set(meta.id, managed)
+      // Older auto-labelling stored values on plain labels (`bug::bug`, `bug::Bug`) and empty values
+      // (`trip::`). Read them in canonical form before the automation snapshot below, so the cleanup
+      // fires no label events; the canonical list reaches disk with the session's next save.
+      if (labelTree) managed.labels = this.canonicalLabels(workspaceRootPath, managed.labels, labelTree)
 
-          // Initialize session metadata in AutomationSystem for diffing
-          const automationSystem = this.automationSystems.get(workspaceRootPath)
-          if (automationSystem) {
-            automationSystem.setInitialSessionMetadata(meta.id, {
-              permissionMode: meta.permissionMode,
-              labels: meta.labels,
-              isFlagged: meta.isFlagged,
-              sessionStatus: meta.sessionStatus,
-              sessionName: managed.name,
-            })
-          }
-
-          totalSessions++
+      // Migration: clear orphaned llmConnection references (e.g., after connection was deleted)
+      if (managed.llmConnection) {
+        const conn = resolveSessionConnection(managed.llmConnection, undefined)
+        if (!conn) {
+          sessionLog.warn(`Session ${meta.id} has orphaned llmConnection "${managed.llmConnection}", clearing`)
+          managed.llmConnection = undefined
+          managed.connectionLocked = false
         }
       }
 
-      sessionLog.info(`Loaded ${totalSessions} sessions from disk (metadata only)`)
-    } catch (error) {
-      sessionLog.error('Failed to load sessions from disk:', error)
+      // Initialize mode-manager state for restored sessions even before agent creation.
+      // This keeps diagnostics/effective mode aligned with persisted session metadata.
+      setPermissionMode(meta.id, managed.permissionMode ?? 'ask', { changedBy: 'restore' })
+      if (managed.previousPermissionMode) {
+        hydratePreviousPermissionMode(meta.id, managed.previousPermissionMode)
+      }
+
+      this.sessions.set(meta.id, managed)
+
+      // Initialize session metadata in AutomationSystem for diffing
+      const automationSystem = this.automationSystems.get(workspaceRootPath)
+      if (automationSystem) {
+        automationSystem.setInitialSessionMetadata(meta.id, {
+          permissionMode: meta.permissionMode,
+          labels: managed.labels,
+          isFlagged: meta.isFlagged,
+          sessionStatus: meta.sessionStatus,
+          sessionName: managed.name,
+        })
+      }
+
+      count++
     }
+    return count
+  }
+
+  /**
+   * A session's labels in canonical form for its workspace's label tree (canonicalizeSessionLabels):
+   * how every label list read from disk or handed in by a writer is stored, so older auto-labelling's
+   * `bug::bug` / `bug::Bug` / `trip::` read as `bug` / `trip` and duplicates never reach the UI,
+   * automations or agents. Unchanged when the label config can't be read.
+   */
+  private canonicalLabels(workspaceRootPath: string, labels: string[] | undefined, labelTree?: LabelConfig[]): string[] | undefined {
+    if (!labels?.length) return labels
+    try {
+      return canonicalizeSessionLabels(labels, labelTree ?? listLabels(workspaceRootPath))
+    } catch (e) {
+      sessionLog.warn('Could not canonicalize session labels:', e)
+      return labels
+    }
+  }
+
+  /** The session a branch was forked from: live in memory, else its header on disk. */
+  private branchParent(managed: ManagedSession): BranchParent | null {
+    if (!managed.branchFromSessionPath) return null
+    const parentId = basename(managed.branchFromSessionPath)
+    return this.sessions.get(parentId) ?? readSessionHeader(getSessionFilePath(managed.workspace.rootPath, parentId))
   }
 
   // Suppress fs.watch metadata-revert events for the window in which our own
@@ -3528,7 +3815,7 @@ export class SessionManager implements ISessionManager {
       managed.tokenUsage = stored.tokenUsage
       managed.pendingPlanExecution = stored.pendingPlanExecution
       // Deferred-load fields (intentionally undefined after startup, see
-      // loadSessionsFromDisk). Populate from disk only if not already set in
+      // ingestWorkspaceSessions). Populate from disk only if not already set in
       // memory — a caller may have mutated them via setSessionSources etc.
       if (managed.enabledSourceSlugs === undefined) managed.enabledSourceSlugs = stored.enabledSourceSlugs
       if (managed.lastReadMessageId === undefined) managed.lastReadMessageId = stored.lastReadMessageId
@@ -4180,6 +4467,47 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * One OAuth sign-in serves every session paused on the source: complete each session's
+   * pending OAuth request for it in this workspace and resume it. `boundRequests` (the cards
+   * that started or joined the sign-in) also count when their session no longer holds the
+   * request in memory — `pendingAuthRequest` is not persisted, so a restart forgets it.
+   * Resumed turns run in the background so sessions don't wait on each other's turns.
+   */
+  completeAuthRequestsForSource(
+    workspaceId: string,
+    sourceSlug: string,
+    result: { email?: string; workspace?: string },
+    boundRequests: Array<{ sessionId: string; authRequestId: string }> = [],
+  ): string[] {
+    const bound = new Map(boundRequests.map(r => [r.sessionId, r.authRequestId]))
+    const resumed: string[] = []
+    for (const managed of this.sessions.values()) {
+      if (managed.workspace.id !== workspaceId) continue
+      // The fresh tokens void any refresh-failure cooldown, whether or not the session was waiting
+      managed.tokenRefreshManager.clearCooldown(sourceSlug)
+
+      let requestId: string | undefined
+      const pending = managed.pendingAuthRequest
+      if (pending) {
+        // A session holds one request at a time; answer it only if it is this source's sign-in
+        if (pending.type !== 'credential' && pending.sourceSlug === sourceSlug) requestId = pending.requestId
+      } else {
+        const boundId = bound.get(managed.id)
+        if (boundId && managed.messages.some(m =>
+          m.role === 'auth-request' && m.authRequestId === boundId && m.authStatus === 'pending')) {
+          requestId = boundId
+        }
+      }
+      if (!requestId) continue
+
+      resumed.push(managed.id)
+      this.completeAuthRequest(managed.id, { requestId, sourceSlug, success: true, ...result })
+        .catch(error => sessionLog.error(`Failed to resume session ${managed.id} after ${sourceSlug} sign-in:`, error))
+    }
+    return resumed
+  }
+
+  /**
    * Handle credential input from the UI (for non-OAuth auth)
    * Called when user submits credentials via the inline form
    */
@@ -4381,14 +4709,6 @@ export class SessionManager implements ISessionManager {
     return result
   }
 
-  /**
-   * Reload all sessions from disk.
-   * Used after importing sessions to refresh the in-memory session list.
-   */
-  reloadSessions(): void {
-    this.loadSessionsFromDisk()
-  }
-
   getSessions(workspaceId?: string): Session[] {
     // Returns session metadata only - messages are NOT included to save memory
     // Use getSession(id) to load messages for a specific session
@@ -4576,9 +4896,9 @@ export class SessionManager implements ISessionManager {
     workspaceId: string,
     options?: import('@craft-agent/shared/protocol').CreateSessionOptions,
     // Transport concern, deliberately NOT on the wire DTO: by default every created session is
-    // announced to the renderer (see notifySessionCreated). Callers that register the session
-    // themselves — the `sessions:create` RPC adds it from the return value — pass
-    // `{ emitCreatedEvent: false }` to avoid a redundant hydrate.
+    // announced to the renderer (see notifySessionCreated). Callers that announce it themselves
+    // pass `{ emitCreatedEvent: false }`: the `sessions:create` RPC tells every client but the
+    // caller, which adds the session from the return value.
     internal?: { emitCreatedEvent?: boolean },
   ): Promise<Session> {
     const workspace = getWorkspaceByNameOrId(workspaceId)
@@ -4661,11 +4981,13 @@ export class SessionManager implements ISessionManager {
     // workingDirectory configured, inherit it (only when the caller didn't pass an
     // explicit override). This lets "+ New session in {project}" reuse the project's
     // bound directory without duplicating logic on the renderer side.
-    // Subtasks inherit the parent's project when the caller didn't bind one explicitly —
-    // a child of a project-bound task belongs to that project (board quick-add passes none),
-    // so project-scoped filtering sees the whole task family.
-    const inheritedProjectId = options?.parentSessionId
-      ? this.sessions.get(options.parentSessionId)?.projectId
+    // Subtasks and branches inherit their parent's / source's project when the caller didn't
+    // bind one explicitly — a child of a project-bound task belongs to that project (board
+    // quick-add passes none), and so does a branch, so project-scoped filtering sees the whole
+    // family.
+    const inheritFromSessionId = options?.parentSessionId ?? options?.branchFromSessionId
+    const inheritedProjectId = inheritFromSessionId
+      ? this.sessions.get(inheritFromSessionId)?.projectId
       : undefined
     const requestedProjectId = options?.projectId ?? inheritedProjectId
     let resolvedProjectId: string | undefined
@@ -4691,6 +5013,8 @@ export class SessionManager implements ISessionManager {
 
     // Validate branch request up-front so branch metadata is only set for valid branches.
     // This prevents creating sessions that claim to be branched but don't have copied history.
+    // A branch keeps its parent's coding mode: an SDK fork carries the parent's pinned system prompt.
+    let branchSourceCodingMode: boolean | undefined
     let validatedBranch: {
       sourceSessionId: string
       sourceMessageId: string
@@ -4732,6 +5056,7 @@ export class SessionManager implements ISessionManager {
       }
 
       const sourceSession = loadStoredSession(workspaceRootPath, options.branchFromSessionId)
+      branchSourceCodingMode = sourceManaged?.codingMode ?? sourceSession?.codingMode
       if (!sourceSession) {
         sessionLog.warn('Branch validation failed: source session not found on disk', {
           workspaceId,
@@ -4885,9 +5210,13 @@ export class SessionManager implements ISessionManager {
       workingDirectory: resolvedWorkingDir,
       hidden: options?.hidden,
       sessionStatus: options?.sessionStatus,
-      labels: options?.labels,
+      // Automations, spawn_session and task flows hand in labels unvalidated: store them canonical
+      labels: this.canonicalLabels(workspaceRootPath, options?.labels),
       isFlagged: options?.isFlagged,
       projectId: resolvedProjectId,
+      // Only the caller knows a child's project was chosen apart from its parent's (a spawn_session
+      // that names one); a project passed for any other reason (a task's own) doesn't make one.
+      projectOverride: options?.projectOverride && inheritFromSessionId ? true : undefined,
       parentSessionId: options?.parentSessionId,
       taskSlug: options?.taskSlug,
       taskRunId: options?.taskRunId,
@@ -4981,6 +5310,8 @@ export class SessionManager implements ISessionManager {
       llmConnection: options?.llmConnection,
       thinkingLevel: defaultThinkingLevel,
       fastMode: options?.fastMode,
+      // Coding mode: branch source → caller → workspace default. Stored only when on, so default sessions stay unchanged.
+      codingMode: (validatedBranch ? branchSourceCodingMode : options?.codingMode ?? wsConfig?.defaults?.codingMode) || undefined,
       systemPromptPreset: options?.systemPromptPreset,
       enabledSourceSlugs: defaultEnabledSourceSlugs,
       branchFromMessageId: validatedBranch?.sourceMessageId,
@@ -5107,16 +5438,23 @@ export class SessionManager implements ISessionManager {
    *
    * `createSession` calls this by default, so server-side creators get it for free. Use it
    * directly only for sessions built outside `createSession` (e.g. the SessionBundle import
-   * path, which assembles a ManagedSession by hand). The renderer handler is idempotent.
+   * path, which assembles a ManagedSession by hand) or to leave out the client that created it
+   * (`exclude`, a client id: the `sessions:create` RPC). The renderer handler is idempotent.
    */
-  notifySessionCreated(workspaceId: string, sessionId: string): void {
-    this.sendEvent({ type: 'session_created', sessionId }, workspaceId)
+  notifySessionCreated(workspaceId: string, sessionId: string, options: { exclude?: string } = {}): void {
+    this.sendEvent({ type: 'session_created', sessionId }, workspaceId, options.exclude)
   }
 
   /** Resolved working directory of a live session (used by the Tasks Conductor so child
    *  sessions inherit the orchestrator's cwd). Undefined if the session has none or is unknown. */
   getSessionWorkingDirectory(sessionId: string): string | undefined {
     return this.sessions.get(sessionId)?.workingDirectory
+  }
+
+  /** Parent of a live sub-session (the Tasks Conductor refuses to run on one). Undefined if the
+   *  session is top-level or unknown. */
+  getSessionParentId(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.parentSessionId
   }
 
   private async disposeManagedAgentRuntime(managed: ManagedSession, reason: string): Promise<void> {
@@ -5632,6 +5970,8 @@ export class SessionManager implements ISessionManager {
         // Retire branch-only fork metadata now that child session is established
         if (managed.branchFromSdkSessionId) {
           sessionLog.info(`Branch fork established for ${managed.id}: child=${sdkSessionId}, retiring parent fork metadata (parent=${managed.branchFromSdkSessionId})`)
+          const startTotals = branchStartTotals(this.branchParent(managed), managed.branchFromSdkSessionId)
+          if (startTotals) managed.tokenUsage = { ...(managed.tokenUsage ?? DEFAULT_TOKEN_USAGE), lastRunningTotals: startTotals }
           managed.branchFromSdkSessionId = undefined
           managed.branchFromSdkCwd = undefined
           managed.branchFromSdkTurnId = undefined
@@ -5750,8 +6090,10 @@ export class SessionManager implements ISessionManager {
         skipConfigWatcher: true, // Server owns workspace-level ConfigWatcher — don't duplicate in agents
         automationSystem: this.automationSystems.get(managed.workspace.rootPath),
         systemPromptPreset: managed.systemPromptPreset,
+        agentProfile: managed.codingMode ? 'coding' : undefined,
         debugMode: _platform?.isDebugMode ? { enabled: true, logFilePath: _platform.getLogFilePath?.() } : undefined,
         enable1MContext: await (async () => { const { getEnable1MContext } = await import('@craft-agent/shared/config/storage'); return getEnable1MContext(); })(),
+        autoCompactWindow: await (async () => { const { getAutoCompactWindow } = await import('@craft-agent/shared/config/storage'); return getAutoCompactWindow(); })(),
         // Image resize callback — prevents oversized images from entering conversation history
         onImageResize: async (filePath: string, maxSizeBytes: number): Promise<string | null> => {
           try {
@@ -6181,6 +6523,12 @@ export class SessionManager implements ISessionManager {
         log: (line) => sessionLog.info(line),
         isInteractive: () => isAttendedSession(managed),
       })
+      // Subagent model choice (decision model, toggle `subagentModels`): the Claude agent asks it
+      // for Agent calls that name no model; no answer leaves the Settings default in charge.
+      managed.agent.subagentModelPicker = buildSubagentModelPicker({
+        sessionId: managed.id,
+        log: (line) => sessionLog.info(line),
+      })
 
       managed.agent.onPermissionRequest = (request: {
         requestId: string;
@@ -6428,19 +6776,13 @@ export class SessionManager implements ISessionManager {
           sessionLog.warn(`Spawn session: lowered requested mode ${request.permissionMode} to ${permissionMode} (parent ${managed.id} runs in ${parentMode})`)
         }
 
+        const invalid = await spawnRequestError(request, (dir) => runGit(dir, ['rev-parse', '--show-toplevel']))
+        if (invalid) throw new Error(invalid)
+
         const session = await this.createSession(managed.workspace.id, {
-          name: request.name,
-          llmConnection: request.llmConnection ?? managed.llmConnection,
-          model: request.model ?? managed.model,
-          enabledSourceSlugs: request.enabledSourceSlugs ?? managed.enabledSourceSlugs,
+          ...spawnedSessionOptions(request, managed),
           permissionMode,
-          thinkingLevel: request.thinkingLevel ?? managed.thinkingLevel,
           fastMode: request.fastMode ?? managed.fastMode,
-          labels: request.labels ?? managed.labels,
-          workingDirectory: request.workingDirectory,
-          projectId: request.projectId ?? managed.projectId,
-          // Spawned sessions become subtasks of the spawning session.
-          parentSessionId: managed.id,
           // Nobody watches a session an automation, task or CLI run spawns either.
           unattended: !isAttendedSession(managed) || undefined,
         })
@@ -6452,7 +6794,8 @@ export class SessionManager implements ISessionManager {
           for (const a of request.attachments) {
             try {
               const extraDirs = getWorkspaceAllowedDirs(managed.workspace.id)
-              if (request.workingDirectory) extraDirs.push(request.workingDirectory)
+              const childFolder = request.worktreePath ?? request.workingDirectory
+              if (childFolder) extraDirs.push(childFolder)
               const safePath = await validateFilePath(a.path, extraDirs)
               const attachment = readFileAttachment(safePath)
               if (attachment) {
@@ -6482,6 +6825,8 @@ export class SessionManager implements ISessionManager {
           status: 'started' as const,
           connection: session.llmConnection,
           model: session.model,
+          workingDirectory: session.workingDirectory,
+          codingMode: session.codingMode === true,
         }
       }
 
@@ -6568,6 +6913,17 @@ export class SessionManager implements ISessionManager {
           const created = await createTaskFromSpec(this, ws.id, ws.rootPath, parsed.data)
           return { ...created, warnings: [...warnings, ...created.warnings] }
         },
+        // project_memory_append — one O_APPEND write per note, so sessions sharing a
+        // project never drop each other's notes (rewriting MEMORY.md from a
+        // session-start snapshot did). The project is read at call time.
+        appendProjectMemoryFn: async (input) => {
+          if (!managed.projectId) throw new Error('This session is not bound to a project.')
+          const { loadProjectById, appendProjectMemoryEntry } = await import('@craft-agent/shared/projects')
+          const project = loadProjectById(managed.workspace.rootPath, managed.projectId)
+          if (!project) throw new Error(`Project ${managed.projectId} not found.`)
+          const who = (managed.name || managed.id).replace(/\s+/g, ' ').trim()
+          return appendProjectMemoryEntry(managed.workspace.rootPath, project.config.slug, `${new Date().toISOString()} — ${who}`, input.note)
+        },
         // Pages tools (list_pages/get_page/create_page/update_page/
         // write_page_data/delete_page) — grouped callbacks bound to the
         // invoking session's workspace. Storage flows are shared with the
@@ -6587,6 +6943,13 @@ export class SessionManager implements ISessionManager {
             this.enqueuePageThumbnail(managed.workspace.id, managed.workspace.rootPath, pageSlug)
           },
         }),
+        // MCP source resources & prompts (source_list_resources/source_read_resource/
+        // source_list_prompts/source_get_prompt). Pool and enabled sources are read
+        // at call time: getOrCreateAgent replaces the pool when it recreates the agent.
+        mcpSources: buildMcpSourceToolCallbacks({
+          getPool: () => managed.mcpPool,
+          getEnabledSourceSlugs: () => managed.enabledSourceSlugs,
+        }),
         // Decision model (`decide`) — always wired; the callback re-checks the
         // Settings switch, the feature toggle and the key on every call, so an
         // agent that still advertises the tool after the user disabled it gets
@@ -6594,6 +6957,16 @@ export class SessionManager implements ISessionManager {
         decide: buildDecisionToolCallbacks({
           sessionId: managed.id,
           log: (message: string) => sessionLog.info(message),
+        }),
+        // PR watcher tools (pr_status/pr_bind/pr_unbind/pr_set_auto_merge) — Coding mode. Bound to the
+        // invoking session; the registry (handlers/rpc/pr-watch) owns the GitHub credentials and the
+        // watcher, so tokens never reach the agent. getRegistry resolves the current instance at call
+        // time (it is recreated when the RPC handlers re-register).
+        prWatch: buildPrWatchToolCallbacks({
+          sessionId: managed.id,
+          sessionManager: this,
+          getRegistry: getPrWatchRegistry,
+          getAutoFixMonitor: getPrAutoFixMonitor,
         }),
         getSessionInfoFn: (sessionId?: string) => {
           const targetId = sessionId ?? managed.id
@@ -6608,9 +6981,11 @@ export class SessionManager implements ISessionManager {
             createdAt: session.createdAt ?? 0,
             workingDirectory: session.workingDirectory,
             projectId: session.projectId,
+            parentSessionId: session.parentSessionId,
             llmConnection: session.llmConnection,
             model: session.model,
             isActive: session.agent != null,
+            task: this.taskInfoForSession(session),
           }
         },
         listSessionsFn: (options) => {
@@ -6626,7 +7001,8 @@ export class SessionManager implements ISessionManager {
             sessions = sessions.filter(s => s.sessionStatus === options.status)
           }
           if (options?.label) {
-            sessions = sessions.filter(s => s.labels?.includes(options.label!))
+            // By label id: valued entries (`priority::3`) carry the id before the separator
+            sessions = sessions.filter(s => s.labels?.some(entry => entry === options.label || extractLabelId(entry) === options.label))
           }
           if (options?.search) {
             const needle = options.search.toLowerCase()
@@ -6658,6 +7034,8 @@ export class SessionManager implements ISessionManager {
               status: s.sessionStatus ?? 'todo',
               createdAt: s.createdAt ?? 0,
               projectId: s.projectId,
+              parentSessionId: s.parentSessionId,
+              taskSlug: s.taskSlug,
             })),
           }
         },
@@ -6709,40 +7087,8 @@ export class SessionManager implements ISessionManager {
 
           return { resolved: null, available }
         },
-        sendAgentMessageFn: async (sessionId: string, message: string, attachments?: Array<{ path: string; name?: string }>) => {
-          // Build FileAttachment[] from paths (same pattern as spawn_session)
-          let fileAttachments: FileAttachment[] | undefined
-          if (attachments?.length) {
-            const builtAttachments: FileAttachment[] = []
-            for (const a of attachments) {
-              try {
-                const extraDirs = getWorkspaceAllowedDirs(managed.workspace.id)
-                const safePath = await validateFilePath(a.path, extraDirs)
-                const attachment = readFileAttachment(safePath)
-                if (attachment) {
-                  if (a.name) attachment.name = a.name
-                  builtAttachments.push(attachment)
-                }
-              } catch (error) {
-                const msg = error instanceof Error ? error.message : String(error)
-                sessionLog.warn(`send_agent_message: blocked attachment path ${a.path}: ${msg}`)
-              }
-            }
-            if (builtAttachments.length > 0) fileAttachments = builtAttachments
-          }
-
-          // Capture the target's busy state BEFORE delivery so the sender gets a
-          // truthful ack. A busy (mid-turn) target queues the message and replays
-          // it after the current turn (anthropic defaults to 'queue'); an idle
-          // target starts processing immediately. sendMessage throws for an
-          // unknown session — that rejection propagates to the handler's catch.
-          const targetBusy = this.sessions.get(sessionId)?.isProcessing === true
-          await this.sendMessage(sessionId, message, fileAttachments)
-          return {
-            delivery: targetBusy ? ('queued' as const) : ('delivered' as const),
-            targetBusy,
-          }
-        },
+        sendAgentMessageFn: (sessionId: string, message: string, attachments?: Array<{ path: string; name?: string }>) =>
+          this.deliverAgentMessage(managed, sessionId, message, attachments),
         activateSourceInSessionFn: async (sourceSlug: string) => {
           const cb = managed.agent?.onSourceActivationRequest
           if (!cb) {
@@ -6755,14 +7101,16 @@ export class SessionManager implements ISessionManager {
               reason: 'Activation failed — source may be unusable (disabled/unauthenticated) or server build failed. Check session logs.',
             }
           }
-          // Both backends need the current turn to end before new tools are visible:
-          // Claude SDK freezes mcpServers at query() start; Pi only picks up new proxy
-          // tool defs on the next handlePrompt (`toolsChanged` flag in pi-agent-server).
-          // Mark a pending restart on the agent — ClaudeAgent/PiAgent consume it after
-          // the next tool_result, yield source_activated, and forceAbort. The
-          // `source_activated` handler in this class then schedules a server-side
-          // resend of the original user message with a "[{slug} activated]" suffix —
-          // landing in a fresh turn with tools live (craft-agents-oss#804).
+          // Both backends show new tools from the next turn on: Claude sets each turn's
+          // MCP servers on its keep-alive query at turn start (a per-turn query gets them
+          // at creation); Pi picks up new proxy tool defs on the next handlePrompt
+          // (`toolsChanged` flag in pi-agent-server). Mark a pending restart on the agent —
+          // ClaudeAgent/PiAgent consume it after the next tool_result, yield
+          // source_activated, and end the turn (Claude's keep-alive query is stopped like
+          // a user Stop, so its background agents survive). The `source_activated` handler
+          // in this class then schedules a server-side resend of the original user message
+          // with a "[{slug} activated]" suffix — a new turn with the tools live
+          // (craft-agents-oss#804).
           const userMessage = managed.agent?.getCurrentTurnUserMessage?.() ?? ''
           if (userMessage) {
             managed.agent?.setPendingSourceActivationRestart({ sourceSlug, userMessage })
@@ -7046,44 +7394,141 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Set the LLM connection for a session.
-   * Can only be changed before the first message is sent (connection is locked after).
-   * This determines which LLM provider/backend will be used for this session.
+   * Set the LLM connection for a session. Any connection can be chosen before the first
+   * message; after it the connection is locked, except for an explicit `switchAccount` to
+   * another Claude subscription account that can continue the chat (OSS #1155).
    */
-  async setSessionConnection(sessionId: string, connectionSlug: string): Promise<void> {
-    const managed = this.sessions.get(sessionId)
-    if (!managed) {
-      sessionLog.warn(`setSessionConnection: session ${sessionId} not found`)
-      throw new Error(`Session ${sessionId} not found`)
+  async setSessionConnection(sessionId: string, connectionSlug: string, switchAccount = false): Promise<void> {
+    if (switchAccount) return this.switchClaudeAccount(sessionId, connectionSlug)
+
+    // Serialized with sends, so a first message can't be admitted while the connection changes.
+    await this.sendInSlot(this.reserveAdmission(sessionId), async () => {
+      const managed = this.sessions.get(sessionId)
+      if (!managed) {
+        sessionLog.warn(`setSessionConnection: session ${sessionId} not found`)
+        throw new Error(`Session ${sessionId} not found`)
+      }
+
+      // Messages load lazily: a started session whose messages aren't loaded would look empty.
+      await this.ensureMessagesLoaded(managed)
+      if (managed.messages.length > 0 || hasConversationStarted(managed)) {
+        sessionLog.warn(`setSessionConnection: cannot change connection after session has started (${sessionId})`)
+        throw new Error('Cannot change connection after session has started')
+      }
+
+      const connection = getLlmConnection(connectionSlug)
+      if (!connection) {
+        sessionLog.warn(`setSessionConnection: connection "${connectionSlug}" not found`)
+        throw new Error(`LLM connection "${connectionSlug}" not found`)
+      }
+
+      managed.llmConnection = connectionSlug
+      // Persist in-memory state directly to avoid race with pending queue writes
+      this.persistSession(managed)
+      await this.flushSession(managed.id)
+      sessionLog.info(`Set LLM connection for session ${sessionId} to ${connectionSlug}`)
+
+      // Notify UI that connection changed (triggers capabilities refresh)
+      this.sendEvent({
+        type: 'connection_changed',
+        sessionId,
+        connectionSlug,
+        supportsBranching: resolveSupportsBranching(managed),
+      }, managed.workspace.id)
+    })
+  }
+
+  /**
+   * Move a started chat to another Claude subscription account (OSS #1155), e.g. when the
+   * current one hit its usage limit. The transcript (SDK session id), model and draft stay;
+   * the next turn runs on the new account. Refused while the chat has work in flight, or
+   * when the account can't continue it (`canSwitchClaudeAccount`).
+   */
+  private async switchClaudeAccount(sessionId: string, connectionSlug: string): Promise<void> {
+    const target = getLlmConnection(connectionSlug)
+    if (!target) throw new Error(`LLM connection "${connectionSlug}" not found`)
+    if (this.sessions.get(sessionId)?.llmConnection === connectionSlug) return
+
+    // Before taking the admission slot: this may refresh the token over the network, and
+    // the user's sends would wait on a slot held meanwhile. It reads the connection's own
+    // sign-in, including the legacy slot a default connection may run on.
+    const token = await this.getClaudeAccountToken(connectionSlug)
+    if (!token.accessToken) {
+      throw new Error(token.transientRefreshError
+        ? `Couldn't refresh the sign-in of ${target.name}: ${token.transientRefreshError}`
+        : `${target.name} is not signed in`)
     }
 
-    // Only allow changing connection before first message (session hasn't started)
-    if (managed.messages && managed.messages.length > 0) {
-      sessionLog.warn(`setSessionConnection: cannot change connection after session has started (${sessionId})`)
-      throw new Error('Cannot change connection after session has started')
+    await this.sendInSlot(this.reserveAdmission(sessionId), async () => {
+      const managed = this.sessions.get(sessionId)
+      if (!managed) throw new Error(`Session ${sessionId} not found`)
+      if (managed.llmConnection === connectionSlug) return
+
+      const busy = this.accountSwitchBlocker(managed)
+      if (busy) {
+        sessionLog.info(`switchClaudeAccount: refused for ${sessionId}: ${busy}`)
+        throw new Error(busy)
+      }
+
+      // The model the chat runs now (normalized, else its connection's default), so the new
+      // account continues with it instead of switching to its own default.
+      const workspaceConfig = loadWorkspaceConfig(managed.workspace.rootPath)
+      const { connection: current, resolvedModel } = resolveBackendContext({
+        sessionConnectionSlug: managed.llmConnection,
+        workspaceDefaultConnectionSlug: workspaceConfig?.defaults?.defaultLlmConnection,
+        managedModel: managed.model,
+      })
+      if (!canSwitchClaudeAccount(current, target, resolvedModel)) {
+        throw new Error(`${target.name} can't continue this chat`)
+      }
+
+      // A keep-alive agent keeps its CLI, started with the old account's credentials, open
+      // between turns and reports isProcessing() all along, so tryRefreshAgentRuntime would
+      // never restart it. Dispose it: the next turn starts a CLI with the new account and
+      // resumes the same SDK session (transcripts don't depend on the account).
+      if (managed.agent) await this.disposeManagedAgentRuntime(managed, 'Claude account switch')
+
+      const previousSlug = managed.llmConnection
+      const modelChanged = managed.model !== resolvedModel
+      managed.llmConnection = connectionSlug
+      managed.model = resolvedModel
+      this.persistSession(managed)
+      await this.flushSession(managed.id)
+      sessionLog.info(`Switched session ${sessionId} from connection ${previousSlug} to ${connectionSlug} (model ${resolvedModel})`)
+
+      this.sendEvent({
+        type: 'connection_changed',
+        sessionId,
+        connectionSlug,
+        supportsBranching: resolveSupportsBranching(managed),
+      }, managed.workspace.id)
+      if (modelChanged) {
+        this.sendEvent({ type: 'session_model_changed', sessionId, model: resolvedModel }, managed.workspace.id)
+      }
+    })
+  }
+
+  /** Why the chat can't switch accounts now, or null: a switch replaces the agent, which would cut off work in flight. */
+  private accountSwitchBlocker(managed: ManagedSession): string | null {
+    if (managed.isProcessing || managed.isAsyncOperationOngoing || managed.pendingActivationResend || managed.autoRetryTimer) {
+      return 'Wait for the chat to finish before switching accounts'
     }
-
-    // Validate connection exists
-    const { getLlmConnection } = await import('@craft-agent/shared/config/storage')
-    const connection = getLlmConnection(connectionSlug)
-    if (!connection) {
-      sessionLog.warn(`setSessionConnection: connection "${connectionSlug}" not found`)
-      throw new Error(`LLM connection "${connectionSlug}" not found`)
+    if (managed.messageQueue.length > 0 || managed.pendingQueueReplays) {
+      return 'Wait for the queued messages to be sent before switching accounts'
     }
+    if (managed.pendingHandoffSummary) {
+      return 'Wait for the handoff summary before switching accounts'
+    }
+    if (this.keepBackgroundTasksAlive && [...managed.backgroundTaskRegistry.values()].some(task => task.status === 'running')) {
+      return 'Stop the running background tasks before switching accounts'
+    }
+    return null
+  }
 
-    managed.llmConnection = connectionSlug
-    // Persist in-memory state directly to avoid race with pending queue writes
-    this.persistSession(managed)
-    await this.flushSession(managed.id)
-    sessionLog.info(`Set LLM connection for session ${sessionId} to ${connectionSlug}`)
-
-    // Notify UI that connection changed (triggers capabilities refresh)
-    this.sendEvent({
-      type: 'connection_changed',
-      sessionId,
-      connectionSlug,
-      supportsBranching: resolveSupportsBranching(managed),
-    }, managed.workspace.id)
+  /** The connection's own Claude sign-in, refreshed when expired (a test seam). */
+  private async getClaudeAccountToken(connectionSlug: string): Promise<{ accessToken: string | null; transientRefreshError?: string }> {
+    const { getValidClaudeOAuthToken } = await import('@craft-agent/shared/auth')
+    return getValidClaudeOAuthToken(connectionSlug)
   }
 
   // ============================================
@@ -7183,11 +7628,50 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * `send_agent_message` from the `sender` session: hands the message to the target session and
+   * reports how it was admitted, without waiting for the target's turn (see admitMessage).
+   */
+  private async deliverAgentMessage(
+    sender: ManagedSession,
+    sessionId: string,
+    message: string,
+    attachments?: Array<{ path: string; name?: string }>,
+  ): Promise<{ delivery: MessageAdmission }> {
+    // Build FileAttachment[] from paths (same pattern as spawn_session)
+    let fileAttachments: FileAttachment[] | undefined
+    if (attachments?.length) {
+      const builtAttachments: FileAttachment[] = []
+      for (const a of attachments) {
+        try {
+          const extraDirs = getWorkspaceAllowedDirs(sender.workspace.id)
+          const safePath = await validateFilePath(a.path, extraDirs)
+          const attachment = readFileAttachment(safePath)
+          if (attachment) {
+            if (a.name) attachment.name = a.name
+            builtAttachments.push(attachment)
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error)
+          sessionLog.warn(`send_agent_message: blocked attachment path ${a.path}: ${msg}`)
+        }
+      }
+      if (builtAttachments.length > 0) fileAttachments = builtAttachments
+    }
+
+    // Resolves once the target has admitted the message (started a turn for it, or queued or
+    // steered it into the running one), never after the target's turn: the sender's own turn
+    // must not wait for it (craft-agents-oss#1132). An unknown session rejects, which
+    // propagates to the tool handler's catch.
+    const { outcome } = await this.admitMessage(sessionId, message, fileAttachments)
+    return { delivery: outcome }
+  }
+
+  /**
    * Dispatch a plan approval for a session, equivalent to the desktop
    * "Accept plan" button. Switches the session out of Explore mode (safe)
    * into allow-all (or back to Guarded, see `planExecutionMode`) if needed so the plan can execute without per-tool
-   * prompts, then sends the approval message through the normal sendMessage
-   * path.
+   * prompts, then sends the approval message. Resolves once the message is admitted, not after the
+   * plan has run (the messaging gateway's button handler awaits this, craft-agents-oss#1130).
    */
   async acceptPlan(sessionId: string, _planPath?: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
@@ -7200,7 +7684,7 @@ export class SessionManager implements ISessionManager {
       this.setSessionPermissionMode(sessionId, planExecutionMode(managed.previousPermissionMode))
     }
 
-    await this.sendMessage(sessionId, PLAN_APPROVAL_MESSAGE)
+    await this.admitMessage(sessionId, PLAN_APPROVAL_MESSAGE)
   }
 
   // ============================================
@@ -7491,6 +7975,9 @@ export class SessionManager implements ISessionManager {
    * the Tasks Conductor). `getLastFinalAssistantMessageId` is private and returns
    * an id; this wraps it to return the message content. Never exposed to agents —
    * child node output is read here, not via any tool/RPC.
+   *
+   * fork: upstream v0.16 removed this (base had it); the fork's ISessionManager
+   * and Conductor host still use it, so it is restored here.
    */
   getSessionFinalText(sessionId: string): string | undefined {
     const managed = this.sessions.get(sessionId)
@@ -8219,7 +8706,18 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Public entry point. Announces an ordinary send for the whole of its
+   * Send a message to a session. For an idle session this returns only after the whole turn;
+   * callers that must not wait for the turn use {@link admitMessage}.
+   *
+   * Sends to one session are admitted one at a time: each runs from entry until its message is
+   * queued, steered, or its turn has claimed the session (`isProcessing` + a new
+   * `processingGeneration`). Agent setup and the turn itself run after admission. Without it, two
+   * sends to an idle session both passed the busy check (reached after awaits) and both started a
+   * turn, the later one superseding the earlier. When the turn before queued messages ends, their
+   * replay is due at once (reserveQueueReplay): a message sent before the replay starts its turn is
+   * queued behind them, not run ahead of them.
+   *
+   * Public entry point (fork, SUV-0064). Announces an ordinary send for the whole of its
    * lifetime and guarantees the announcement is withdrawn — including on a
    * throw, which is the case scattered `delete` calls cannot cover and where a
    * leak would leave the session permanently un-callable by any Page.
@@ -8228,6 +8726,30 @@ export class SessionManager implements ISessionManager {
    * the announcement stops mattering as soon as a stronger signal exists.
    * Deleting twice is a no-op.
    */
+  /**
+   * `sendMessage` for callers that record the run's result (automations, webhook
+   * actions). A setup failure (backend never starts) or a chat error resolves
+   * `sendMessage` with an `error` event rather than rejecting, so resolving says
+   * nothing about success. This returns `{ ok: false }` for that case. A
+   * rejection still propagates unchanged, so callers that already handle a
+   * thrown send (and their tests) keep doing so.
+   * A send queued behind a running turn returns `{ ok: true }`: it was admitted.
+   */
+  async sendMessageWithOutcome(
+    sessionId: string,
+    message: string,
+    attachments?: FileAttachment[],
+    storedAttachments?: StoredAttachment[],
+    options?: SendMessageOptions,
+  ): Promise<SendMessageOutcome> {
+    let failure: string | undefined
+    await this.sendMessage(sessionId, message, attachments, storedAttachments, {
+      ...options,
+      onTurnFailed: (error) => { failure ??= error },
+    })
+    return failure === undefined ? { ok: true } : { ok: false, error: failure }
+  }
+
   async sendMessage(
     sessionId: string,
     message: string,
@@ -8236,16 +8758,22 @@ export class SessionManager implements ISessionManager {
     options?: SendMessageInternalOptions,
     existingMessageId?: string,
     _isAuthRetry?: boolean,
-    onAck?: (messageId: string) => void,
+    onAck?: (messageId: string, outcome: MessageAdmission) => void,
     rpcContext?: { callerClientId?: string },
     /**
      * Forwarded verbatim to {@link sendMessageInner} — see its parameter doc.
-     * The wrapper must carry it: `processNextQueuedMessage` claims an admission
-     * synchronously and then calls THIS method, so dropping the parameter here
-     * would silently make the replay claim a second admission inside.
+     * A caller that already claimed a shutdown admission passes it here so the
+     * inner method adopts it instead of claiming a second one. (The queued
+     * replay no longer comes through here: it claims its admission inside its
+     * admission slot and calls `sendAdmittedMessage` directly; see
+     * `processNextQueuedMessage`.)
      */
     admission?: SendAdmission,
   ): Promise<void> {
+    // A send to a session the background startup load has not ingested yet
+    // (craft-agents#1113) waits for it rather than throwing not found. Only
+    // when the id is missing, so ordinary sends keep their same-tick ordering.
+    if (!this.sessions.has(sessionId)) await this.whenSessionsLoaded()
     const announces = options?.pageCallback === undefined
     if (announces) this.announceOrdinarySend(sessionId)
     try {
@@ -8289,13 +8817,13 @@ export class SessionManager implements ISessionManager {
     existingMessageId?: string,
     _isAuthRetry?: boolean,
     /**
-     * Internal hook fired after the user message has been pushed to
-     * `managed.messages` and persisted to disk, but before the model-streaming
-     * work begins. The RPC handler uses this to send a synchronous "accepted"
-     * ack to the client so a crash mid-stream doesn't lose the user message
-     * (#616). Pre-persist errors still reject the outer promise as before.
+     * Internal hook fired once the user message is persisted to disk and admitted: queued or
+     * steered into the running turn, or, for an idle session, after its turn has claimed the
+     * session and before agent setup and model streaming. The RPC handler uses this to send a
+     * synchronous "accepted" ack to the client so a crash mid-stream doesn't lose the user
+     * message (#616). Errors before the ack still reject the outer promise as before.
      */
-    onAck?: (messageId: string) => void,
+    onAck?: (messageId: string, outcome: MessageAdmission) => void,
     /**
      * Optional transport context. The `sessions.sendMessage` RPC handler passes
      * `{ callerClientId: ctx.clientId }` so the SM can pin the desktop client
@@ -8365,7 +8893,177 @@ export class SessionManager implements ISessionManager {
     options?: SendMessageInternalOptions,
     existingMessageId?: string,
     _isAuthRetry?: boolean,
-    onAck?: (messageId: string) => void,
+    onAck?: (messageId: string, outcome: MessageAdmission) => void,
+    rpcContext?: { callerClientId?: string },
+  ): Promise<void> {
+    // Composition (fork shutdown admission outside, upstream per-session slot
+    // inside): the fork `SendAdmission` was claimed synchronously by the caller
+    // and makes this send visible to shutdown; the upstream slot is reserved in
+    // the same tick (no await above this line since the claim) and orders this
+    // send behind earlier sends to the same session.
+    await this.sendInSlot(this.reserveAdmission(sessionId), endAdmission =>
+      this.sendAdmittedMessage(admission, endAdmission, sessionId, message, attachments, storedAttachments, options, existingMessageId, _isAuthRetry, onAck, rpcContext))
+  }
+
+  /**
+   * Hand a message to a session without waiting for its turn (see ISessionManager.admitMessage).
+   * A failure in a turn it started, its setup included, ends that turn inside sendMessage. Anything
+   * still thrown after admission is reported here, and the turn ended if the session still runs it.
+   */
+  admitMessage(
+    sessionId: string,
+    message: string,
+    attachments?: FileAttachment[],
+    storedAttachments?: StoredAttachment[],
+    options?: SendMessageOptions,
+  ): Promise<AdmittedMessage> {
+    return new Promise<AdmittedMessage>((resolve, reject) => {
+      let admitted: { outcome: MessageAdmission; generation: number } | undefined
+      const onAck = (messageId: string, outcome: MessageAdmission) => {
+        if (admitted) return
+        admitted = { outcome, generation: this.sessions.get(sessionId)?.processingGeneration ?? -1 }
+        resolve({ messageId, outcome })
+      }
+      this.sendMessage(sessionId, message, attachments, storedAttachments, options, undefined, undefined, onAck)
+        .then(() => {
+          // e.g. a duplicate source-activation retry, dropped before it created a message
+          if (!admitted) reject(new Error(`Message to session ${sessionId} was not admitted`))
+        })
+        .catch(err => {
+          if (!admitted) {
+            reject(err)
+            return
+          }
+          const errorMessage = err instanceof Error ? err.message : String(err)
+          sessionLog.error(`Admitted message failed for session ${sessionId}: ${errorMessage}`)
+          const managed = this.sessions.get(sessionId)
+          if (!managed) return
+          this.sendEvent({ type: 'error', sessionId, error: errorMessage }, managed.workspace.id)
+          if (admitted.outcome === 'started' && managed.isProcessing && managed.processingGeneration === admitted.generation) {
+            this.onProcessingStopped(sessionId, 'error')
+          }
+        })
+    })
+  }
+
+  /** Takes the session's next admission slot now, synchronously: a send reserved later waits for it. */
+  private reserveAdmission(sessionId: string): AdmissionSlot {
+    const ready = this.admissionTails.get(sessionId) ?? Promise.resolve()
+    let release!: () => void
+    const released = new Promise<void>(resolve => { release = resolve })
+    // Settles only after the earlier slots too, so releasing a slot early can't let a later send
+    // in ahead of them.
+    const tail: Promise<void> = Promise.all([ready, released]).then(() => {
+      if (this.admissionTails.get(sessionId) === tail) this.admissionTails.delete(sessionId)
+    })
+    this.admissionTails.set(sessionId, tail)
+    return { ready, release }
+  }
+
+  /**
+   * Marks a replay of the queue as due, synchronously: from now on a send to the idle session is
+   * queued behind the queued messages (see sendAdmittedMessage) until the returned release runs,
+   * when the replay has claimed the session or found nothing to replay. Release is idempotent.
+   */
+  private reserveQueueReplay(managed: ManagedSession): () => void {
+    managed.pendingQueueReplays = (managed.pendingQueueReplays ?? 0) + 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      managed.pendingQueueReplays = Math.max(0, (managed.pendingQueueReplays ?? 1) - 1)
+    }
+  }
+
+  /** Runs a send in its slot once the slot is ready; the slot is released when the send ends, if not before. */
+  private async sendInSlot(slot: AdmissionSlot, send: (endAdmission: () => void) => Promise<void>): Promise<void> {
+    try {
+      await slot.ready
+      await send(slot.release)
+    } finally {
+      slot.release()
+    }
+  }
+
+  /**
+   * Sets up a turn's agent: fresh tokens for the enabled sources, every source for context, and the
+   * enabled sources' servers. Waits for a handoff summary the first turn carries.
+   */
+  private async setUpTurnAgent(managed: ManagedSession, sendSpan: ReturnType<typeof perf.span>): Promise<AgentInstance> {
+    const sessionId = managed.id
+    const workspaceRootPath = managed.workspace.rootPath
+    const enabledSlugs = managed.enabledSourceSlugs ?? []
+    const hasSources = enabledSlugs.length > 0
+
+    // Load enabled sources up-front so we can refresh tokens BEFORE getOrCreateAgent
+    // runs its internal cold-session build. Otherwise that build sees stale tokens
+    // and emits AUTH_REQUIRED, causing a brief "needs_auth" UI flicker before the
+    // post-build refresh restores state (#710).
+    const sources: LoadedSource[] = hasSources
+      ? getSourcesBySlugs(workspaceRootPath, enabledSlugs)
+      : []
+
+    if (hasSources && managed.tokenRefreshManager) {
+      const refreshResult = await refreshExpiredCredentials(sources, managed.tokenRefreshManager)
+      if (refreshResult.failedSources.length > 0) {
+        sessionLog.warn('[OAuth] Some sources failed token refresh:', refreshResult.failedSources.map(f => f.slug))
+      }
+      if (refreshResult.refreshedCount > 0) {
+        sendSpan.mark('oauth.refreshed')
+      }
+    }
+
+    // Get or create the agent (lazy loading). Its internal cold-session build at
+    // ~L2956 now sees fresh tokens (or correctly-needs_auth failed sources, since
+    // ensureFreshToken mirrors the disk write to source.config in-memory).
+    const agent = await this.getOrCreateAgent(managed)
+    sendSpan.mark('agent.ready')
+
+    // Always set all sources for context (even if none are enabled), including built-ins
+    const allSources = loadAllSources(workspaceRootPath)
+    agent.setAllSources(allSources)
+    sendSpan.mark('sources.loaded')
+
+    // Apply source servers if any are enabled
+    if (hasSources) {
+      const sessionPath = getSessionStoragePath(workspaceRootPath, sessionId)
+      // Single fresh build — tokens already refreshed above.
+      const { mcpServers, apiServers, errors } = await buildServersFromSources(sources, sessionPath, managed.tokenRefreshManager, agent.getSummarizeCallback())
+      if (errors.length > 0) {
+        sessionLog.warn(`Source build errors:`, errors)
+      }
+
+      const mcpCount = Object.keys(mcpServers).length
+      const apiCount = Object.keys(apiServers).length
+      if (mcpCount > 0 || apiCount > 0 || enabledSlugs.length > 0) {
+        const usableSources = sources.filter(isSourceUsable)
+        const intendedSlugs = usableSources.map(s => s.config.slug)
+        await agent.setSourceServers(mcpServers, apiServers, intendedSlugs)
+        sessionLog.info(`Applied ${mcpCount} MCP + ${apiCount} API sources to session ${sessionId} (${allSources.length} total)`)
+      }
+      sendSpan.mark('servers.applied')
+    }
+
+    // Continued from another session: the summary this first turn carries may still be generating
+    // (the agent above was set up meanwhile)
+    if (managed.pendingHandoffSummary) await this.waitForHandoffSummary(managed)
+    return agent
+  }
+
+  /** `sendMessage` once admitted; calls `endAdmission` as soon as the message is admitted. */
+  private async sendAdmittedMessage(
+    /** The fork shutdown admission (`admitSend`) this send runs under; settled by its owner. */
+    admission: SendAdmission,
+    endAdmission: () => void,
+    sessionId: string,
+    message: string,
+    attachments?: FileAttachment[],
+    storedAttachments?: StoredAttachment[],
+    /** INTERNAL shape: carries the Page-callback seam (see `runAdmittedSend`). */
+    options?: SendMessageInternalOptions,
+    existingMessageId?: string,
+    _isAuthRetry?: boolean,
+    onAck?: (messageId: string, outcome: MessageAdmission) => void,
     rpcContext?: { callerClientId?: string },
   ): Promise<void> {
     const managed = this.sessions.get(sessionId)
@@ -8468,23 +9166,45 @@ export class SessionManager implements ISessionManager {
       sessionLog.info(`sendMessage: delivery guard refused for ${sessionId} (${vetoed})`)
       return
     }
+    if (!activationResend && !_isAuthRetry) managed.turnFromUser = !options?.hidden
 
     // If currently processing, behavior depends on the connection's
     // `midStreamBehavior` (resolved via {@link resolveMidStreamBehavior},
     // defaults to provider-appropriate value):
     //
     // - 'steer': try to deliver into the in-flight turn. Pi steers natively;
-    //   Claude emulates via PreToolUse hook. If `redirect()` returns false
-    //   (Claude with no live query, or backend can't steer), the backend has
-    //   already called forceAbort(Redirect) and we queue for replay.
+    //   Claude emulates via PreToolUse hook. While the agent isn't streaming
+    //   the turn (its setup or end) the message is queued as in 'queue' (see
+    //   shouldAttemptMidStreamSteer). If `redirect()` returns false anyway, the
+    //   backend has already called forceAbort(Redirect) and we queue for replay.
     // - 'queue': hold the message untouched; the current turn keeps running
     //   to natural completion; replay as a new turn afterwards. NO call to
     //   `agent.redirect()`, NO forceAbort, NO interruption.
+    //
+    // Between turns, queued messages whose replay is due hold the session for them
+    // (reserveQueueReplay): a message sent before the replay starts its turn is queued behind them,
+    // with no turn to steer into. Not the replay itself, nor an auth retry of the running request.
+    const behindQueuedMessages = !managed.isProcessing && !existingMessageId && !_isAuthRetry
+      && (managed.pendingQueueReplays ?? 0) > 0
     // `pageCallbackTurnPending` joins `isProcessing` here, not instead of it: a
     // callback that has committed has an accepted turn, so a send arriving now
     // belongs behind it exactly as it would behind a running one. Without this
     // the user's message commits alongside and two turns start.
-    if (managed.isProcessing || managed.pageCallbackTurnPendingToken !== undefined) {
+    if (managed.isProcessing || managed.pageCallbackTurnPendingToken !== undefined || behindQueuedMessages) {
+      if (existingMessageId) {
+        // A replay checks for an idle session in its admission slot (processNextQueuedMessage), and
+        // only a send holding the slot claims the session.
+        throw new Error(`Replay of ${existingMessageId} found session ${sessionId} busy`)
+      }
+      if (pageCallback) {
+        // Structural backstop for "delivered iff reported delivered". The
+        // guard above refuses on the same predicate as this branch
+        // (pageCallbackRefusal), so this is unreachable; if the two ever drift,
+        // the callback is refused here before anything is pushed or persisted
+        // rather than silently queued while its caller is told it was refused.
+        sessionLog.error(`sendMessage: page callback reached the queue branch for ${sessionId}; refusing`)
+        return
+      }
       const connection = resolveSessionConnection(managed.llmConnection, undefined)
       // Fallback to 'steer' when no connection is resolvable — preserves
       // today's exact behavior (call redirect, take whatever it returns).
@@ -8507,6 +9227,8 @@ export class SessionManager implements ISessionManager {
       // So this send queues directly, exactly as 'queue' mode does, and leaves
       // `wasInterrupted` alone. Fork-only seam; upstream has no accepted-turn
       // marker, so its steering flow below is gated on this.
+      // Also true for a send queued behind a due replay (`behindQueuedMessages`):
+      // there is no running turn to steer into either way.
       const awaitingAcceptedTurn = !managed.isProcessing
 
       // Create user message for UI
@@ -8531,7 +9253,7 @@ export class SessionManager implements ISessionManager {
       // replay after `complete` instead of steering (OSS #1058). Not an interruption.
       // fork: also never steer before the accepted-turn marker is set.
       const compactionInFlight = agent?.isCompactionInFlight?.() === true
-      const attemptedSteer = shouldAttemptMidStreamSteer(behavior, textOnly, agent) && !awaitingAcceptedTurn
+      const attemptedSteer = !behindQueuedMessages && shouldAttemptMidStreamSteer(behavior, textOnly, agent) && !awaitingAcceptedTurn
       const steered = attemptedSteer && agent
         ? agent.redirect(message, { messageId: userMessage.id })
         : false
@@ -8540,7 +9262,7 @@ export class SessionManager implements ISessionManager {
         (managed.acceptedSteers ??= new Map()).set(userMessage.id, payload)
       }
       if (steered) (managed.turnSteers ??= []).push(message)
-      sessionLog.info('mid-stream send', { sessionId, behavior, steered, textOnly, compactionInFlight, awaitingAcceptedTurn, queueLengthBefore: managed.messageQueue.length })
+      sessionLog.info('mid-stream send', { sessionId, behavior, steered, textOnly, compactionInFlight, awaitingAcceptedTurn, behindQueuedMessages, queueLengthBefore: managed.messageQueue.length })
 
       const delivery = resolveMidStreamDeliveryOutcome(attemptedSteer ? 'steer' : 'queue', steered)
       userMessage.isQueued = delivery.shouldQueue
@@ -8587,8 +9309,10 @@ export class SessionManager implements ISessionManager {
         // processNextQueuedMessage is identical.
         // Stripped: a queued message is replayed on a later turn, and the
         // callback seam's guard and commit hook belong to THIS attempt only.
-        // (A callback never reaches here — its guard refuses a processing
-        // session — but the strip is structural rather than reliant on that.)
+        // (A callback never reaches here: the guard refuses a processing,
+        // accepted-turn-pending or replay-due session, and the queue branch
+        // returns early for a callback as a backstop. The strip stays
+        // structural rather than reliant on either.)
         // Upstream pushes `payload` bare; the fork keeps the persistable-options
         // narrowing so a replay cannot carry a live callback handle.
         payload.options = toPersistableSendOptions(options)
@@ -8620,7 +9344,8 @@ export class SessionManager implements ISessionManager {
       // before we tell the renderer "accepted" — `persistSession` only
       // enqueues with a 500ms debounce. (#616 reliability fix.)
       await this.flushSession(managed.id)
-      onAck?.(userMessage.id)
+      endAdmission()
+      onAck?.(userMessage.id, delivery.shouldQueue ? 'queued' : 'steered')
       return
     }
 
@@ -8672,7 +9397,8 @@ export class SessionManager implements ISessionManager {
 
       // Persist + flush before announcing — the user message must be
       // genuinely on disk before we tell the renderer "accepted", and
-      // `persistSession` is debounced (500ms). #616.
+      // `persistSession` is debounced (500ms). #616. The ack itself waits for the
+      // claim below (upstream: a single `onAck` at claim; see D6).
       // A callback holds a claim on its own write; every other sender keeps the
       // existing fire-and-forget persist.
       const persistHandle = pageCallback ? this.persistSessionChecked(managed) : undefined
@@ -8683,7 +9409,6 @@ export class SessionManager implements ISessionManager {
         // firing durability off it would have the page told its message was
         // saved when the disk had said otherwise.
         const receipt = await persistHandle!.receipt
-        onAck?.(userMessage.id)
         if (!receipt.ok) {
           sessionLog.warn(`Page callback message not durable for ${sessionId}: ${receipt.error}`)
         }
@@ -8694,16 +9419,19 @@ export class SessionManager implements ISessionManager {
         pageCallback.onDurabilityResolved(receipt.ok)
       } else {
         await this.flushSession(managed.id)
-        onAck?.(userMessage.id)
       }
 
-      // Emit user_message event so UI can confirm the optimistic message
+      // Emit user_message event so UI can confirm the optimistic message.
+      // freshTurn (A1 D4): this emission starts a brand-new turn, so a REST
+      // route still streaming the previous turn ends there. Steer and queued
+      // emissions never carry it. Older peers ignore the field.
       this.sendEvent({
         type: 'user_message',
         sessionId,
         message: userMessage,
         status: 'accepted',
-        optimisticMessageId: options?.optimisticMessageId
+        optimisticMessageId: options?.optimisticMessageId,
+        freshTurn: true,
       }, managed.workspace.id)
 
       // If this is the first user message and no title exists, set one immediately
@@ -8752,7 +9480,7 @@ export class SessionManager implements ISessionManager {
     if (!options?.hidden) {
       try {
         const labelTree = listLabels(managed.workspace.rootPath)
-        this.applyAutoLabelMatches(managed, evaluateAutoLabels(message, labelTree))
+        this.applyAutoLabelMatches(managed, evaluateAutoLabels(message, labelTree, managed.labels ?? []), labelTree)
         void this.applySemanticAutoLabels(managed, message, labelTree)
       } catch (e) {
         sessionLog.warn(`Auto-label evaluation failed for session ${sessionId}:`, e)
@@ -8780,6 +9508,9 @@ export class SessionManager implements ISessionManager {
         optimisticMessageId: options?.optimisticMessageId,
       })
       this.persistSession(managed)
+      // Admitted (queued), not started: release the slot and give the single ack.
+      endAdmission()
+      onAck?.(userMessage.id, 'queued')
       return
     }
 
@@ -8860,6 +9591,11 @@ export class SessionManager implements ISessionManager {
     // A Stop from now on (not a stale stopRequested flag) keeps this turn from starting.
     const turnStopEpoch = managed.stopEpoch ?? 0
 
+    // The turn has claimed the session: a later send now sees it busy and is queued or steered.
+    // Acking only here means a caller resolved by the ack never finds the session idle.
+    endAdmission()
+    onAck?.(userMessage.id, 'started')
+
     // Pre-enable sources required by invoked skills (Issue #249)
     // This eliminates the two-turn penalty where the agent discovers missing sources at runtime.
     // Uses targeted loadSkillBySlug() instead of loadAllSkills() to avoid O(N) filesystem scans.
@@ -8925,59 +9661,12 @@ export class SessionManager implements ISessionManager {
     const sendSpan = perf.span('session.sendMessage', { sessionId })
 
     const workspaceRootPath = managed.workspace.rootPath
-    const enabledSlugs = managed.enabledSourceSlugs ?? []
-    const hasSources = enabledSlugs.length > 0
-
-    // Load enabled sources up-front so we can refresh tokens BEFORE getOrCreateAgent
-    // runs its internal cold-session build. Otherwise that build sees stale tokens
-    // and emits AUTH_REQUIRED, causing a brief "needs_auth" UI flicker before the
-    // post-build refresh restores state (#710).
-    const sources: LoadedSource[] = hasSources
-      ? getSourcesBySlugs(workspaceRootPath, enabledSlugs)
-      : []
-
-    if (hasSources && managed.tokenRefreshManager) {
-      const refreshResult = await refreshExpiredCredentials(sources, managed.tokenRefreshManager)
-      if (refreshResult.failedSources.length > 0) {
-        sessionLog.warn('[OAuth] Some sources failed token refresh:', refreshResult.failedSources.map(f => f.slug))
-      }
-      if (refreshResult.refreshedCount > 0) {
-        sendSpan.mark('oauth.refreshed')
-      }
-    }
-
-    // Get or create the agent (lazy loading). Its internal cold-session build at
-    // ~L2956 now sees fresh tokens (or correctly-needs_auth failed sources, since
-    // ensureFreshToken mirrors the disk write to source.config in-memory).
-    const agent = await this.getOrCreateAgent(managed)
-    sendSpan.mark('agent.ready')
-
-    // Always set all sources for context (even if none are enabled), including built-ins
-    const allSources = loadAllSources(workspaceRootPath)
-    agent.setAllSources(allSources)
-    sendSpan.mark('sources.loaded')
-
-    // Apply source servers if any are enabled
-    if (hasSources) {
-      const sessionPath = getSessionStoragePath(workspaceRootPath, sessionId)
-      // Single fresh build — tokens already refreshed above.
-      const { mcpServers, apiServers, errors } = await buildServersFromSources(sources, sessionPath, managed.tokenRefreshManager, agent.getSummarizeCallback())
-      if (errors.length > 0) {
-        sessionLog.warn(`Source build errors:`, errors)
-      }
-
-      const mcpCount = Object.keys(mcpServers).length
-      const apiCount = Object.keys(apiServers).length
-      if (mcpCount > 0 || apiCount > 0 || enabledSlugs.length > 0) {
-        const usableSources = sources.filter(isSourceUsable)
-        const intendedSlugs = usableSources.map(s => s.config.slug)
-        await agent.setSourceServers(mcpServers, apiServers, intendedSlugs)
-        sessionLog.info(`Applied ${mcpCount} MCP + ${apiCount} API sources to session ${sessionId} (${allSources.length} total)`)
-      }
-      sendSpan.mark('servers.applied')
-    }
 
     try {
+      // A failure here (a backend that can't start, a source build) ends the turn like any turn
+      // error below: otherwise the session stayed processing and its queued messages never ran.
+      const agent = await this.setUpTurnAgent(managed, sendSpan)
+
       sessionLog.info('Starting chat for session:', sessionId)
       sessionLog.info('Workspace:', JSON.stringify(managed.workspace, null, 2))
       sessionLog.info('Message:', message)
@@ -9045,9 +9734,12 @@ export class SessionManager implements ISessionManager {
         return
       }
       if (suggestionHint) turnContext.push(suggestionHint)
-      // A /compact turn takes neither: trailing text would become compaction instructions.
+      // A /compact turn takes no context: text around it would become compaction instructions (a
+      // task's spec then goes with the next turn).
+      const sessionContext = isCompactCommand ? null : this.takeTaskSessionContext(managed, _isAuthRetry)
       const chatOptions: ChatOptions = {
         ...(thinkingOverride ? { thinkingOverride } : {}),
+        ...(sessionContext ? { sessionContext, onSessionContextDelivered: () => this.commitTaskSessionContext(managed) } : {}),
         ...(turnContext.length > 0 && !isCompactCommand ? { turnContext: turnContext.join('\n\n') } : {}),
       }
 
@@ -9172,7 +9864,10 @@ export class SessionManager implements ISessionManager {
 
           sendSpan.mark('chat.complete')
           sendSpan.end()
-          this.onProcessingStopped(sessionId, 'complete')
+          // The backend also ends a turn the user stopped with `complete`. Reporting that as a
+          // completion marked a stopped task step done with no output (found 2026-10-11).
+          const stoppedDuringTurn = (managed.stopEpoch ?? 0) !== turnStopEpoch
+          this.onProcessingStopped(sessionId, stoppedDuringTurn ? 'interrupted' : 'complete')
           return  // Exit function, skip finally block (onProcessingStopped handles cleanup)
         }
 
@@ -9242,6 +9937,13 @@ export class SessionManager implements ISessionManager {
           sessionId,
           error: error instanceof Error ? error.message : 'Unknown error'
         }, managed.workspace.id)
+        // The send resolves rather than rejects on this path; tell a caller that
+        // asked (sendMessageWithOutcome) so it cannot record the run as clean.
+        try {
+          options?.onTurnFailed?.(error instanceof Error ? error.message : String(error))
+        } catch (hookError) {
+          sessionLog.warn('sendMessage: onTurnFailed hook threw', hookError)
+        }
         // Handle error via centralized handler
         this.onProcessingStopped(sessionId, 'error')
       }
@@ -9298,13 +10000,17 @@ export class SessionManager implements ISessionManager {
     // telling the LLM the previous response was cut short
     managed.wasInterrupted = true
 
-    // Force-abort via Query.close() - sends soft interrupt to the backend
+    // Stop the turn, keeping background agents alive where the backend can (Claude keep-alive);
+    // otherwise hard-abort (Query.close() soft interrupt).
     if (managed.agent) {
-      // BEFORE the abort: `forceAbort` clears the backend's steer slot, and a
-      // steer accepted into this turn has not been delivered — stopping is not
-      // the same as answering it. Asked here or it is never asked.
+      // BEFORE either stop path: `forceAbort` clears the backend's steer slot
+      // (and whether `stopTurn` does is backend-defined), and a steer accepted
+      // into this turn has not been delivered — stopping is not the same as
+      // answering it. Asked here or it is never asked.
       this.recoverPendingSteers(managed)
-      managed.agent.forceAbort(AbortReason.UserStop)
+      if (!managed.agent.stopTurn?.()) {
+        managed.agent.forceAbort(AbortReason.UserStop)
+      }
     }
 
     // Only show "Response interrupted" message when user explicitly clicked Stop
@@ -9489,6 +10195,7 @@ export class SessionManager implements ISessionManager {
    * Used by the Tasks Conductor; empty until something subscribes, so zero overhead otherwise.
    */
   private sessionCompletionListeners = new Set<(evt: SessionCompletionEvent) => void>()
+  private readonly sessionActivityListeners = new Map<string, Set<() => void>>()
 
   /**
    * Subscribe to in-process session completion (Tasks Conductor seam).
@@ -9498,6 +10205,37 @@ export class SessionManager implements ISessionManager {
     this.sessionCompletionListeners.add(listener)
     return () => {
       this.sessionCompletionListeners.delete(listener)
+    }
+  }
+
+  /**
+   * Subscribe to a session's activity: called for every event its agent emits (text, thinking,
+   * tool calls, status). Lets a caller time out only a turn that has stalled, not one that is
+   * slow but working. In-process only. Returns an unsubscribe function.
+   */
+  onSessionActivity(sessionId: string, listener: () => void): () => void {
+    let listeners = this.sessionActivityListeners.get(sessionId)
+    if (!listeners) {
+      listeners = new Set()
+      this.sessionActivityListeners.set(sessionId, listeners)
+    }
+    listeners.add(listener)
+    return () => {
+      const current = this.sessionActivityListeners.get(sessionId)
+      current?.delete(listener)
+      if (current?.size === 0) this.sessionActivityListeners.delete(sessionId)
+    }
+  }
+
+  private notifySessionActivity(sessionId: string): void {
+    const listeners = this.sessionActivityListeners.get(sessionId)
+    if (!listeners) return
+    for (const listener of [...listeners]) {
+      try {
+        listener()
+      } catch (err) {
+        sessionLog.error(`onSessionActivity listener threw for session ${sessionId}:`, err)
+      }
     }
   }
 
@@ -9701,189 +10439,210 @@ export class SessionManager implements ISessionManager {
     // `finally` always has something to release and a slow finaliser cannot
     // resolve the deferred belonging to a turn that started after it.
     const finalization = this.claimTurnFinalization(sessionId)
+    // Upstream queue-replay reservation, released in the same `finally` unless
+    // step 5 hands it to the replay.
+    let releaseReplay: (() => void) | undefined
     try {
-        const managed = this.sessions.get(sessionId)
-        if (!managed) return
+      const managed = this.sessions.get(sessionId)
+      if (!managed) return
 
-        // The safety timer has done its job (or was beaten to it). Clearing here
-        // keeps it from outliving the turn it was watching.
-        if (managed.forceStopCleanupTimer) {
-          clearTimeout(managed.forceStopCleanupTimer)
-          managed.forceStopCleanupTimer = undefined
+      // The safety timer has done its job (or was beaten to it). Clearing here
+      // keeps it from outliving the turn it was watching.
+      if (managed.forceStopCleanupTimer) {
+        clearTimeout(managed.forceStopCleanupTimer)
+        managed.forceStopCleanupTimer = undefined
+      }
+
+      // fork: upstream clears `acceptedSteers` HERE, ahead of the settlement
+      // below. That clear destroys the only record of which steers were
+      // outstanding, so `recoverPendingSteers` finds no payload for anything the
+      // backend hands back, and the provisional markers of the delivered ones
+      // are dropped without ever asking. Both jobs — re-queue the undelivered,
+      // retire the markers of the delivered — belong to the one settlement call
+      // below, which empties the map itself.
+
+      sessionLog.info(`Processing stopped for session ${sessionId}: ${reason}`)
+
+      // Settle the steer slot while the backend can still answer. Deliberately
+      // in this handler's SYNCHRONOUS prefix: the generator's `finally` runs
+      // when the iterator is closed, which is after this point, and it would
+      // clear the backend's copy first. A null answer here is the affirmative
+      // evidence that the last steer was delivered — the only thing allowed to
+      // drop a provisional marker. Runs BEFORE the replay reservation below so a
+      // steer handed back undelivered is already in `messageQueue` and is
+      // covered by that reservation.
+      this.recoverPendingSteers(managed)
+
+      // 1. Cleanup state
+      // Queued messages replay before anything sent from here on: their replay is due before the
+      // session reads as idle, so a message sent while the steps below run is queued behind them.
+      // The replay starts in step 5.
+      releaseReplay = managed.messageQueue.length > 0 ? this.reserveQueueReplay(managed) : undefined
+      this.setProcessing(managed, false, finalization)
+      managed.stopRequested = false  // Reset for next turn
+      // A retry still to come continues this request: its own stop closes these.
+      if (!managed.autoRetryTimer && managed.pendingActivationResend === undefined && !managed.authRetryInProgress) {
+        this.finishSuggestionTrace(managed)
+        finishLargeResultExcerpts(managed.id)
+      }
+
+      // 1b. Orphan backstop: with the default per-turn subprocess model, any
+      // background sub-agent still marked `running` dies when this turn's
+      // subprocess is torn down. Flip those registry entries to `orphaned` so a
+      // later "status?" query never reports a dead task as running. Suppressed
+      // when WS2 keep-alive keeps the query alive across turns.
+      this.markOrphanedBackgroundTasks(sessionId)
+
+      const turnStartFinalMessageId = managed.turnStartFinalMessageId
+      managed.turnStartFinalMessageId = undefined
+
+      // Clear agent control overlay between turns. The session keeps browser
+      // ownership (boundSessionId) — only the visual overlay is removed.
+      // Full unbind happens below when the queue is empty (session truly done).
+      const turnBpm = this.getBrowserPaneManagerForSession(sessionId)
+      if (turnBpm) {
+        // Same guard as the queue-empty teardown below: a remote BPM throw on a
+        // headless server must not abort processing-stop handling.
+        try {
+          await turnBpm.clearVisualsForSession(sessionId)
+        } catch (err) {
+          sessionLog.warn(`Browser-pane visual clear failed for ${sessionId} (continuing):`, err)
         }
+      }
 
-        // fork: upstream clears `acceptedSteers` HERE, ahead of the settlement
-        // below. That clear destroys the only record of which steers were
-        // outstanding, so `recoverPendingSteers` finds no payload for anything the
-        // backend hands back, and the provisional markers of the delivered ones
-        // are dropped without ever asking. Both jobs — re-queue the undelivered,
-        // retire the markers of the delivered — belong to the one settlement call
-        // a few lines down, which empties the map itself.
+      // 2. Handle unread state based on whether user is viewing this session
+      //    This is the explicit state machine for NEW badge:
+      //    - If user is viewing: mark as read (they saw it complete)
+      //    - If user is NOT viewing: mark as unread (they have new content)
+      //    IMPORTANT: only apply this when the turn produced a NEW final assistant message.
+      const isViewing = this.isSessionBeingViewed(sessionId, managed.workspace.id)
+      const currentFinalMessageId = this.getLastFinalAssistantMessageId(managed.messages)
+      const didReceiveNewFinalMessage = !!currentFinalMessageId && currentFinalMessageId !== turnStartFinalMessageId
 
-        sessionLog.info(`Processing stopped for session ${sessionId}: ${reason}`)
-
-        // 1. Cleanup state
-        this.setProcessing(managed, false, finalization)
-        managed.stopRequested = false  // Reset for next turn
-        // A retry still to come continues this request: its own stop closes these.
-        if (!managed.autoRetryTimer && managed.pendingActivationResend === undefined && !managed.authRetryInProgress) {
-          this.finishSuggestionTrace(managed)
-          finishLargeResultExcerpts(managed.id)
-        }
-
-        // Settle the steer slot while the backend can still answer. Deliberately
-        // in this handler's SYNCHRONOUS prefix: the generator's `finally` runs
-        // when the iterator is closed, which is after this point, and it would
-        // clear the backend's copy first. A null answer here is the affirmative
-        // evidence that the last steer was delivered — the only thing allowed to
-        // drop a provisional marker.
-        this.recoverPendingSteers(managed)
-
-        // 1b. Orphan backstop: with the default per-turn subprocess model, any
-        // background sub-agent still marked `running` dies when this turn's
-        // subprocess is torn down. Flip those registry entries to `orphaned` so a
-        // later "status?" query never reports a dead task as running. Suppressed
-        // when WS2 keep-alive keeps the query alive across turns.
-        this.markOrphanedBackgroundTasks(sessionId)
-
-        const turnStartFinalMessageId = managed.turnStartFinalMessageId
-        managed.turnStartFinalMessageId = undefined
-
-        // Clear agent control overlay between turns. The session keeps browser
-        // ownership (boundSessionId) — only the visual overlay is removed.
-        // Full unbind happens below when the queue is empty (session truly done).
-        const turnBpm = this.getBrowserPaneManagerForSession(sessionId)
-        if (turnBpm) {
-          // Same guard as the queue-empty teardown below: a remote BPM throw on a
-          // headless server must not abort processing-stop handling.
-          try {
-            await turnBpm.clearVisualsForSession(sessionId)
-          } catch (err) {
-            sessionLog.warn(`Browser-pane visual clear failed for ${sessionId} (continuing):`, err)
-          }
-        }
-
-        // 2. Handle unread state based on whether user is viewing this session
-        //    This is the explicit state machine for NEW badge:
-        //    - If user is viewing: mark as read (they saw it complete)
-        //    - If user is NOT viewing: mark as unread (they have new content)
-        //    IMPORTANT: only apply this when the turn produced a NEW final assistant message.
-        const isViewing = this.isSessionBeingViewed(sessionId, managed.workspace.id)
-        const currentFinalMessageId = this.getLastFinalAssistantMessageId(managed.messages)
-        const didReceiveNewFinalMessage = !!currentFinalMessageId && currentFinalMessageId !== turnStartFinalMessageId
-
-        if (reason === 'complete' && didReceiveNewFinalMessage) {
-          if (isViewing) {
-            // User is watching - mark as read immediately
-            await this.markSessionRead(sessionId)
-          } else {
-            // User is not watching - mark as unread for NEW badge
-            if (!managed.hasUnread) {
-              managed.hasUnread = true
-              await updateSessionMetadata(managed.workspace.rootPath, sessionId, { hasUnread: true })
-              this.emitUnreadSummaryChanged()
-            }
-          }
-        }
-
-        // 3. Auto-complete mini agent sessions to avoid session list clutter
-        //    Mini agents are spawned from EditPopovers for quick config edits
-        //    and should automatically move to 'done' when finished
-        if (reason === 'complete' && managed.systemPromptPreset === 'mini' && managed.sessionStatus !== 'done') {
-          sessionLog.info(`Auto-completing mini agent session ${sessionId}`)
-          // Deterministic host code, not the model: a mini agent spawned from an EditPopover has
-          // finished its one job, and leaving it open is list clutter. Declared intent by design.
-          await this.setSessionStatus(sessionId, 'done', hostOrigin('mini-agent auto-complete'))
-        }
-
-        // 4. Apply deferred external metadata updates captured while processing.
-        if (managed.pendingExternalMetadata) {
-          const pendingHeader = managed.pendingExternalMetadata
-          managed.pendingExternalMetadata = undefined
-          sessionLog.info(`Applying deferred external metadata for session ${sessionId} after processing stop`)
-          this.applyExternalSessionMetadata(managed, pendingHeader)
-        }
-
-        // A Pages toggle that landed mid-turn must rebuild the static Claude/Pi
-        // prompt and tool registration before an already-queued follow-up starts.
-        // The refresh deliberately allows a queue but still refuses live work.
-        if (this.pendingPagesRuntimeRefreshes.has(managed.id)) {
-          try {
-            await this.refreshManagedPagesRuntime(managed)
-          } catch (error) {
-            sessionLog.warn(`Deferred Pages runtime refresh failed for ${managed.id}: ${error instanceof Error ? error.message : String(error)}`)
-          }
-        }
-
-        // 5. Check queue and process or complete
-        if (managed.messageQueue.length > 0) {
-          // Has queued messages - process next
-          this.processNextQueuedMessage(sessionId)
+      if (reason === 'complete' && didReceiveNewFinalMessage) {
+        if (isViewing) {
+          // User is watching - mark as read immediately
+          await this.markSessionRead(sessionId)
         } else {
-          // Session is truly done — release browser ownership.
-          // The window stays alive (hidden) and becomes reusable by future sessions.
-          // On the next turn, getOrCreateForSession() will re-bind it.
-          const doneBpm = this.getBrowserPaneManagerForSession(sessionId)
-          if (doneBpm) {
-            // Teardown must never block completion. On a headless/WebUI server the BPM is
-            // remote and these calls throw (BROWSER_NO_CAPABLE_CLIENT) when no desktop
-            // browser client is connected — which previously aborted onProcessingStopped
-            // before emitSessionComplete, hanging the Tasks Conductor completion seam.
-            try {
-              await doneBpm.clearVisualsForSession(sessionId)
-              doneBpm.unbindAllForSession(sessionId)
-            } catch (err) {
-              sessionLog.warn(`Browser-pane teardown failed for ${sessionId} (continuing to completion):`, err)
-            }
+          // User is not watching - mark as unread for NEW badge
+          if (!managed.hasUnread) {
+            managed.hasUnread = true
+            await updateSessionMetadata(managed.workspace.rootPath, sessionId, { hasUnread: true })
+            this.emitUnreadSummaryChanged()
           }
+        }
+      }
 
-          // No queue - emit complete to UI (include tokenUsage and hasUnread for state updates)
-          this.sendEvent({
-            type: 'complete',
-            sessionId,
-            tokenUsage: managed.tokenUsage,
-            hasUnread: managed.hasUnread,  // Propagate unread state to renderer
-            // WS2: when keep-alive keeps the persistent query open across turns, the
-            // turn ending does NOT kill background sub-agents. Tell the renderer so its
-            // chip orphan-backstop does not falsely flip live tasks to `orphaned`; a
-            // real `task_completed` will arrive when the agent actually finishes.
-            backgroundTasksAlive: this.keepBackgroundTasksAlive,
-          }, managed.workspace.id)
+      // 3. Auto-complete mini agent sessions to avoid session list clutter
+      //    Mini agents are spawned from EditPopovers for quick config edits
+      //    and should automatically move to 'done' when finished
+      if (reason === 'complete' && managed.systemPromptPreset === 'mini' && managed.sessionStatus !== 'done') {
+        sessionLog.info(`Auto-completing mini agent session ${sessionId}`)
+        // Deterministic host code, not the model: a mini agent spawned from an EditPopover has
+        // finished its one job, and leaving it open is list clutter. Declared intent by design.
+        await this.setSessionStatus(sessionId, 'done', hostOrigin('mini-agent auto-complete'))
+      }
 
-          // Tasks Conductor seam: signal true completion (queue empty) with the stop
-          // reason + this turn's final assistant message, so the Conductor can advance
-          // the corresponding node. In-process only; never sent to the renderer/agents.
-          this.emitSessionComplete({
-            sessionId,
-            workspaceId: managed.workspace.id,
-            reason,
-            finalMessageId: currentFinalMessageId,
-            finalText: currentFinalMessageId
-              ? managed.messages.find(m => m.id === currentFinalMessageId)?.content
-              : undefined,
-            tokenUsage: managed.tokenUsage,
-          })
+      // 4. Apply deferred external metadata updates captured while processing.
+      if (managed.pendingExternalMetadata) {
+        const pendingHeader = managed.pendingExternalMetadata
+        managed.pendingExternalMetadata = undefined
+        sessionLog.info(`Applying deferred external metadata for session ${sessionId} after processing stop`)
+        this.applyExternalSessionMetadata(managed, pendingHeader)
+      }
 
-          // Hidden/mini sessions have no status worth changing; task sessions are the Conductor's.
-          if (reason === 'complete' && didReceiveNewFinalMessage && currentFinalMessageId
-              && !managed.contextThresholdState?.autoHandoffPending && !managed.hidden && managed.systemPromptPreset !== 'mini' && !managed.taskRunId && !managed.taskSlug) {
-            void this.applyTurnOutcome(managed, currentFinalMessageId)
-            if (!managed.triggeredBy) void this.refreshTitleIfDrifted(managed)
-          }
+      // A Pages toggle that landed mid-turn must rebuild the static Claude/Pi
+      // prompt and tool registration before an already-queued follow-up starts.
+      // The refresh deliberately allows a queue but still refuses live work.
+      if (this.pendingPagesRuntimeRefreshes.has(managed.id)) {
+        try {
+          await this.refreshManagedPagesRuntime(managed)
+        } catch (error) {
+          sessionLog.warn(`Deferred Pages runtime refresh failed for ${managed.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
 
-          // fork(PLAN-055 / SUV-0072): the handoff turn is over — apply status/archive.
-          // Awaited so the persist below records the cleared pending marker; errors
-          // must not break turn completion.
+      // 5. Check queue and process or complete
+      if (managed.messageQueue.length > 0) {
+        // Has queued messages - process next. A message queued during the
+        // awaits above (no reservation taken at entry) gets one here.
+        this.processNextQueuedMessage(sessionId, releaseReplay)
+        releaseReplay = undefined
+      } else if (managed.isProcessing) {
+        // A turn started while the steps above ran (a message sent when none was queued, or this
+        // turn's end reported twice): the session isn't done, and that turn's own end completes it.
+        sessionLog.info(`Session ${sessionId} is running another turn; not reporting completion`)
+      } else {
+        // Session is truly done — release browser ownership.
+        // The window stays alive (hidden) and becomes reusable by future sessions.
+        // On the next turn, getOrCreateForSession() will re-bind it.
+        const doneBpm = this.getBrowserPaneManagerForSession(sessionId)
+        if (doneBpm) {
+          // Teardown must never block completion. On a headless/WebUI server the BPM is
+          // remote and these calls throw (BROWSER_NO_CAPABLE_CLIENT) when no desktop
+          // browser client is connected — which previously aborted onProcessingStopped
+          // before emitSessionComplete, hanging the Tasks Conductor completion seam.
           try {
-            await this.completeAutoHandoff(managed, reason)
-          } catch (error) {
-            sessionLog.error(`Auto-handoff follow-through failed for ${sessionId}:`, error)
+            await doneBpm.clearVisualsForSession(sessionId)
+            doneBpm.unbindAllForSession(sessionId)
+          } catch (err) {
+            sessionLog.warn(`Browser-pane teardown failed for ${sessionId} (continuing to completion):`, err)
           }
         }
 
-        // 6. Always persist
-        this.persistSession(managed)
+        // No queue - emit complete to UI (include tokenUsage and hasUnread for state updates)
+        this.sendEvent({
+          type: 'complete',
+          sessionId,
+          tokenUsage: managed.tokenUsage,
+          hasUnread: managed.hasUnread,  // Propagate unread state to renderer
+          // WS2: when keep-alive keeps the persistent query open across turns, the
+          // turn ending does NOT kill background sub-agents. Tell the renderer so its
+          // chip orphan-backstop does not falsely flip live tasks to `orphaned`; a
+          // real `task_completed` will arrive when the agent actually finishes.
+          backgroundTasksAlive: this.keepBackgroundTasksAlive,
+        }, managed.workspace.id)
+
+        // Tasks Conductor seam: signal true completion (queue empty) with the stop
+        // reason + this turn's final assistant message, so the Conductor can advance
+        // the corresponding node. In-process only; never sent to the renderer/agents.
+        const turnFinalMessageId = didReceiveNewFinalMessage ? currentFinalMessageId : undefined
+        this.emitSessionComplete({
+          sessionId,
+          workspaceId: managed.workspace.id,
+          reason,
+          finalMessageId: turnFinalMessageId,
+          finalText: turnFinalMessageId
+            ? managed.messages.find(m => m.id === turnFinalMessageId)?.content
+            : undefined,
+          backgroundWorkRunning: this.countRunningBackgroundWork(managed),
+          fromUser: managed.turnFromUser !== false,
+          tokenUsage: managed.tokenUsage,
+        })
+
+        // Hidden/mini sessions have no status worth changing; task sessions are the Conductor's.
+        // fork(PLAN-055): an auto-handoff turn's status is applied by completeAutoHandoff below.
+        if (reason === 'complete' && didReceiveNewFinalMessage && currentFinalMessageId
+            && !managed.contextThresholdState?.autoHandoffPending && !managed.hidden && managed.systemPromptPreset !== 'mini' && !managed.taskRunId && !managed.taskSlug) {
+          void this.applyTurnOutcome(managed, currentFinalMessageId)
+          if (!managed.triggeredBy) void this.refreshTitleIfDrifted(managed)
+        }
+
+        // fork(PLAN-055 / SUV-0072): the handoff turn is over — apply status/archive.
+        // Awaited so the persist below records the cleared pending marker; errors
+        // must not break turn completion.
+        try {
+          await this.completeAutoHandoff(managed, reason)
+        } catch (error) {
+          sessionLog.error(`Auto-handoff follow-through failed for ${sessionId}:`, error)
+        }
+      }
+
+      // 6. Always persist
+      this.persistSession(managed)
     } finally {
+      // Not handed to a replay: the queue emptied meanwhile, or a step above threw.
+      releaseReplay?.()
       // FINALISED — and only here. Everything above has run: visuals, read
       // state, status, runtime teardown, the complete event, and the persist
       // that records them. Resolving any earlier would let a shutdown resume
@@ -9897,12 +10656,14 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Process the next message in the queue.
-   * Called by onProcessingStopped when queue has messages.
+   * Replay the queue's next message, with the continuations merged into it, as a new turn.
+   * Called when the turn before it ends (onProcessingStopped) or queued messages are recovered from
+   * disk, with the replay reserved there (reserveQueueReplay). Nothing leaves the queue until the
+   * replay holds the session's admission slot and finds the session idle: when another turn holds
+   * the session instead, that turn's end replays the queue, which still has every entry.
    */
-  private processNextQueuedMessage(sessionId: string): void {
+  private processNextQueuedMessage(sessionId: string, reservedReplay?: () => void): void {
     const managed = this.sessions.get(sessionId)
-    if (!managed || managed.messageQueue.length === 0) return
     // Shutdown stops the CHAIN. `onProcessingStopped` still runs and still
     // persists the turn that was in flight — that is what shutdown waits for —
     // but it must not start the next one, or draining becomes a treadmill and
@@ -9910,21 +10671,94 @@ export class SessionManager implements ISessionManager {
     // survive through `isQueued` on the PERSISTED message — `messageQueue`
     // itself is runtime state that dies with the process — so the cold-load
     // re-queue scan replays them on the next launch.
-    if (this.shuttingDown) {
-      sessionLog.info(`Not replaying queued message for ${sessionId}: shutting down`)
+    if (!managed || managed.messageQueue.length === 0 || this.shuttingDown) {
+      if (managed && this.shuttingDown) sessionLog.info(`Not replaying queued message for ${sessionId}: shutting down`)
+      reservedReplay?.()
       return
     }
+    const releaseReplay = reservedReplay ?? this.reserveQueueReplay(managed)
+    let next: ManagedSession['messageQueue'][number] | undefined
+    let claimed = false
 
-    // OWNED FIRST, synchronously, before the runtime queue gives the message up
-    // and before any marker moves. The send itself is deferred to the next tick,
-    // and the gap between those two things was a hole: the entry had been
-    // shifted out of `messageQueue`, disk had been told the message was no
-    // longer queued, and nothing yet held the work — so a quit landing there saw
-    // an idle session and the message was simply gone. With the admission taken
-    // here, that quit waits for this send to refuse or to take a turn, and the
-    // durable marker stays true until a turn genuinely owns it.
-    const admission = this.admitSend(sessionId)
+    // Process message (use setImmediate to allow current stack to clear)
+    setImmediate(() => {
+      this.sendInSlot(this.reserveAdmission(sessionId), async endAdmission => {
+        // Re-checked inside the slot: a quit, another turn, or a Page callback's
+        // accepted-but-not-started turn may have arrived while the slot waited.
+        // Nothing has left the queue yet, so declining here loses nothing.
+        if (this.sessions.get(sessionId) !== managed || managed.isProcessing || managed.messageQueue.length === 0
+            || this.shuttingDown || managed.pageCallbackTurnPendingToken !== undefined) {
+          sessionLog.info('replay not started', { sessionId, busy: managed.isProcessing, queueLength: managed.messageQueue.length, shuttingDown: this.shuttingDown })
+          releaseReplay()
+          return
+        }
+        // fork(A1 D2): OWNED here, in the same synchronous tick as the check
+        // above and BEFORE the runtime queue gives the message up. A quit
+        // landing after this waits for the send to refuse or take a turn, and
+        // the durable `isQueued` marker stays true until a turn owns the message
+        // (cleared in sendAdmittedMessage at claim). Taken inside the slot, not
+        // before `setImmediate`, so the admission is never held across a slot
+        // wait that an account switch or project move may occupy.
+        const admission = this.admitSend(sessionId)
+        try {
+          next = this.takeQueuedTurn(managed)
+          await this.sendAdmittedMessage(
+            admission,
+            () => {
+              claimed = true
+              releaseReplay()
+              endAdmission()
+            },
+            sessionId,
+            next.message,
+            next.attachments,
+            next.storedAttachments,
+            next.options,
+            next.messageId,
+          )
+        } finally {
+          admission.settle()
+        }
+      }).catch(err => {
+        sessionLog.error('replay failed', {
+          sessionId,
+          messageId: next?.messageId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+        // A quit refused the replay before it claimed a turn: the message is
+        // still durably queued (`isQueued` on disk) and replays on next launch.
+        // Not a user-facing failure.
+        if (!claimed && this.shuttingDown) return
+        // Report queued message failures via runtime hooks
+        sessionRuntimeHooks.captureException(err, { errorSource: 'chat-queue', sessionId })
+        // Surface a typed error so the UI can show a clear, actionable banner
+        // instead of a generic "Unknown error" (#616).
+        this.sendEvent({
+          type: 'typed_error',
+          sessionId,
+          error: {
+            code: 'queued_message_replay_failed',
+            title: 'Queued message could not be sent',
+            message: 'A message you sent while the agent was running could not be re-sent automatically. Tap retry to send it now.',
+            actions: [{ key: 'r', label: 'Retry', action: 'retry' }],
+            canRetry: true,
+            originalError: err instanceof Error ? err.message : String(err),
+          },
+        }, managed.workspace.id)
+        // Ends the replay's own turn, or finishes what the turn before it left (the next queued
+        // message, or the session's completion); never another turn that holds the session.
+        if (claimed || !managed.isProcessing) this.onProcessingStopped(sessionId, 'error')
+      }).finally(releaseReplay)
+    })
+  }
 
+  /**
+   * Takes the queue's next message off the queue, with the continuations judged to belong to it
+   * (`mergeWith`), and shows it as processing. Only for a replay that holds the admission slot of an
+   * idle session (see processNextQueuedMessage), so the turn it starts is the session's next one.
+   */
+  private takeQueuedTurn(managed: ManagedSession): ManagedSession['messageQueue'][number] {
+    const sessionId = managed.id
     const first = managed.messageQueue.shift()!
     // Mid-turn messages: entries judged to continue this one are replayed with it as one turn.
     const merged: typeof managed.messageQueue = []
@@ -9972,115 +10806,73 @@ export class SessionManager implements ISessionManager {
         }, managed.workspace.id)
       }
     }
-
-    // Process message (use setImmediate to allow current stack to clear)
-    setImmediate(() => {
-      this.sendMessage(
-        sessionId,
-        next.message,
-        next.attachments,
-        next.storedAttachments,
-        next.options,
-        next.messageId,
-        undefined,
-        undefined,
-        undefined,
-        admission,
-      ).catch(err => {
-        sessionLog.error('replay failed', {
-          sessionId,
-          messageId: next.messageId,
-          error: err instanceof Error ? err.message : String(err),
-        })
-        // Report queued message failures via runtime hooks
-        sessionRuntimeHooks.captureException(err, { errorSource: 'chat-queue', sessionId })
-        // Surface a typed error so the UI can show a clear, actionable banner
-        // instead of a generic "Unknown error" (#616).
-        this.sendEvent({
-          type: 'typed_error',
-          sessionId,
-          error: {
-            code: 'queued_message_replay_failed',
-            title: 'Queued message could not be sent',
-            message: 'A message you sent while the agent was running could not be re-sent automatically. Tap retry to send it now.',
-            actions: [{ key: 'r', label: 'Retry', action: 'retry' }],
-            canRetry: true,
-            originalError: err instanceof Error ? err.message : String(err),
-          },
-        }, managed.workspace.id)
-        // Call onProcessingStopped to handle cleanup and check for more queued messages
-        this.onProcessingStopped(sessionId, 'error')
-      })
-    })
+    return next
   }
 
-  async killShell(sessionId: string, shellId: string): Promise<{ success: boolean; error?: string }> {
+  /**
+   * Stop one background task (shell, agent or workflow) through the session's live agent (SDK
+   * `stop_task`). The stopped status arrives as a task_completed event, which resolves the chip.
+   * Without a live query the task cannot still be running: it ended with the subprocess that ran it.
+   * (This replaced a `pgrep -f <command>` + SIGTERM that also killed same-command processes of other
+   * sessions and projects.)
+   */
+  async stopBackgroundTask(sessionId: string, taskId: string): Promise<StopBackgroundTaskResult> {
     const managed = this.sessions.get(sessionId)
-    if (!managed) {
-      return { success: false, error: 'Session not found' }
-    }
-
-    sessionLog.info(`Killing shell ${shellId} for session: ${sessionId}`)
-
-    // Try to kill the actual process using the stored command
-    const command = managed.backgroundShellCommands.get(shellId)
-    if (command) {
-      try {
-        // Use pkill to find and kill processes matching the command
-        // The -f flag matches against the full command line
-        const { exec } = await import('child_process')
-        const { promisify } = await import('util')
-        const execAsync = promisify(exec)
-
-        // Escape the command for use in pkill pattern
-        // We search for the unique command string in process args
-        const escapedCommand = command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
-        sessionLog.info(`Attempting to kill process with command: ${command.slice(0, 100)}...`)
-
-        // Use pgrep first to find the PID, then kill it
-        // This is safer than pkill -f which can match too broadly
-        try {
-          const { stdout } = await execAsync(`pgrep -f "${escapedCommand}"`)
-          const pids = stdout.trim().split('\n').filter(Boolean)
-
-          if (pids.length > 0) {
-            sessionLog.info(`Found ${pids.length} process(es) to kill: ${pids.join(', ')}`)
-            // Kill each process
-            for (const pid of pids) {
-              try {
-                await execAsync(`kill -TERM ${pid}`)
-                sessionLog.info(`Sent SIGTERM to process ${pid}`)
-              } catch (killErr) {
-                // Process may have already exited
-                sessionLog.warn(`Failed to kill process ${pid}: ${killErr}`)
-              }
-            }
-          } else {
-            sessionLog.info(`No processes found matching command`)
-          }
-        } catch (pgrepErr) {
-          // pgrep returns exit code 1 when no processes found, which is fine
-          sessionLog.info(`No matching processes found (pgrep returned no results)`)
-        }
-
-        // Clean up the stored command
-        managed.backgroundShellCommands.delete(shellId)
-      } catch (err) {
-        sessionLog.error(`Error killing shell process: ${err}`)
+    if (!managed) return { success: false, error: 'Session not found' }
+    const entry = managed.backgroundTaskRegistry.get(taskId)
+    // Nothing alive to stop: record it, so status queries agree with the chip
+    const notRunning = (): StopBackgroundTaskResult => {
+      if (entry?.status === 'running') {
+        entry.status = 'stopped'
+        entry.completedAt = Date.now()
       }
-    } else {
-      sessionLog.warn(`No command stored for shell ${shellId}, cannot kill process`)
+      return { success: false, error: 'not-running' }
     }
+    if (entry && entry.status !== 'running') return { success: false, error: 'not-running' }
+    const stop = managed.agent?.stopBackgroundTask
+    if (!stop) return notRunning()
+    if (entry) entry.stopRequestedAt = Date.now()
+    try {
+      const stopped = await stop.call(managed.agent, taskId)
+      sessionLog.info(`[bg-lifecycle] stop requested`, { sessionId, taskId, delivered: stopped })
+      return stopped ? { success: true } : notRunning()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      // The CLI no longer knows the task (it finished, or died with an earlier subprocess), or the
+      // query is gone: the task is not running — not a failure to report.
+      if (/no task found|is not running|query closed|not running/i.test(message)) return notRunning()
+      if (entry) entry.stopRequestedAt = undefined
+      sessionLog.warn(`[bg-lifecycle] stop failed for task ${taskId}:`, error)
+      return { success: false, error: 'failed' }
+    }
+  }
 
-    // Always emit shell_killed to remove from UI regardless of process kill success
-    this.sendEvent({
-      type: 'shell_killed',
-      sessionId,
-      shellId,
-    }, managed.workspace.id)
+  /**
+   * What a background task of the session has written so far, digested for the chip's card: a
+   * shell's output tail, or an agent's latest message and recent steps. The file is the one the SDK
+   * reported on completion, else the `<taskId>.output` named in the launching tool call's result
+   * (see launchOutputFile). Null when there is nothing to read yet.
+   */
+  async getBackgroundTaskOutput(sessionId: string, taskId: string, kind?: 'agent' | 'shell' | 'workflow'): Promise<BackgroundTaskOutput | null> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return null
+    const path = this.backgroundTaskOutputFile(managed, taskId)
+    if (!path) return null
+    try {
+      return await readBackgroundTaskOutput(path, kind)
+    } catch (error) {
+      sessionLog.debug(`[bg-lifecycle] no readable output for task ${taskId} (${path}):`, error)
+      return null
+    }
+  }
 
-    return { success: true }
+  private backgroundTaskOutputFile(managed: ManagedSession, taskId: string): string | undefined {
+    const reported = managed.backgroundTaskOutputs.get(taskId)?.outputFile
+    if (reported) return reported
+    const toolUseId = managed.backgroundTaskRegistry.get(taskId)?.toolUseId
+    if (!toolUseId) return undefined
+    const launch = managed.messages.find(message => message.toolUseId === toolUseId && message.toolResult)
+    return launch?.toolResult ? launchOutputFile(launch.toolResult, taskId) : undefined
   }
 
   /**
@@ -10096,7 +10888,6 @@ export class SessionManager implements ISessionManager {
     for (const [tid, info] of managed.backgroundTaskOutputs) {
       if (now - info.completedAt > ONE_HOUR) {
         managed.backgroundTaskOutputs.delete(tid)
-        this.taskOutputIndex.delete(tid)
       }
     }
     for (const [tid, info] of managed.backgroundTaskRegistry) {
@@ -10139,6 +10930,21 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * Background agents and Workflows the session's own agent launched that are still running.
+   * Only keep-alive lets them outlive the turn (otherwise they were just marked orphaned), and
+   * their completion wakes the idle session. Shells and other tasks are left out: a dev server or
+   * a watcher may never end, and a task step must not wait for it.
+   */
+  private countRunningBackgroundWork(managed: ManagedSession): number {
+    if (!this.keepBackgroundTasksAlive) return 0
+    let running = 0
+    for (const task of managed.backgroundTaskRegistry.values()) {
+      if (task.status === 'running' && !task.untracked && (task.kind === 'agent' || task.kind === 'workflow')) running++
+    }
+    return running
+  }
+
+  /**
    * Enumerate background tasks for a session for a "status?" query.
    * Returns the main-process registry snapshot — the real source of truth across
    * subprocess boundaries (the SDK's in-subprocess task tools cannot see tasks
@@ -10153,48 +10959,10 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Get output from a background task
-   *
-   * Looks up the output file stored when a task_completed event was received,
-   * reads its contents, and returns them. Falls back to the SDK-provided summary
-   * if the file cannot be read.
-   *
-   * @param taskId - The task or shell ID
-   * @returns Task output content, or null if task not found
-   */
-  async getTaskOutput(taskId: string): Promise<string | null> {
-    // O(1) lookup via taskOutputIndex
-    const sessionId = this.taskOutputIndex.get(taskId)
-    if (!sessionId) {
-      sessionLog.info(`No output found for task: ${taskId} (task may still be running)`)
-      return null
-    }
-
-    const managed = this.sessions.get(sessionId)
-    const info = managed?.backgroundTaskOutputs.get(taskId)
-    if (!info) {
-      // Index out of sync — clean up stale entry
-      this.taskOutputIndex.delete(taskId)
-      return null
-    }
-
-    sessionLog.info(`Found output for task ${taskId}: file=${info.outputFile}, status=${info.status}`)
-    try {
-      const content = await readFile(info.outputFile, 'utf-8')
-      // Delete after successful read to prevent memory leak
-      managed!.backgroundTaskOutputs.delete(taskId)
-      this.taskOutputIndex.delete(taskId)
-      return content
-    } catch (err) {
-      sessionLog.error(`Failed to read task output file: ${info.outputFile}`, err)
-      // Fall back to SDK-provided summary
-      return info.summary || null
-    }
-  }
-
-  /**
-   * Respond to a pending permission request
-   * Returns true if the response was delivered, false if agent/session is gone
+   * Respond to a pending permission request.
+   * Returns true if the response was delivered; false if the request isn't pending (already
+   * answered from another window, the WebUI or a chat binding) or the agent/session is gone.
+   * Every client is told the request was answered (`permission_resolved`) so it drops the prompt.
    */
   respondToPermission(
     sessionId: string,
@@ -10206,9 +10974,13 @@ export class SessionManager implements ISessionManager {
     const managed = this.sessions.get(sessionId)
     if (managed?.agent) {
       const requestMeta = this.pendingPermissionRequests.get(requestId)
+      if (requestMeta?.sessionId !== sessionId) {
+        sessionLog.info(`Permission response for ${requestId} ignored: not pending in session ${sessionId}`)
+        return false
+      }
       this.pendingPermissionRequests.delete(requestId)
 
-      if (requestMeta?.type === 'admin_approval') {
+      if (requestMeta.type === 'admin_approval') {
         const brokerResult = this.privilegedExecutionBroker.resolveApproval(requestId, allowed, {
           expectedCommandHash: requestMeta.commandHash,
         })
@@ -10216,6 +10988,7 @@ export class SessionManager implements ISessionManager {
           sessionLog.warn(`Admin approval rejected by broker for ${requestId}: ${brokerResult.reason}`)
           // Broker rejection should fail closed.
           managed.agent.respondToPermission(requestId, false, false)
+          this.emitPermissionResolved(managed, requestId, false)
           return false
         }
 
@@ -10226,6 +10999,7 @@ export class SessionManager implements ISessionManager {
 
       sessionLog.info(`Permission response for ${requestId}: allowed=${allowed}, alwaysAllow=${alwaysAllow}`)
       managed.agent.respondToPermission(requestId, allowed, alwaysAllow)
+      this.emitPermissionResolved(managed, requestId, allowed)
       return true
     } else {
       sessionLog.warn(`Cannot respond to permission - no agent for session ${sessionId}`)
@@ -10528,6 +11302,7 @@ export class SessionManager implements ISessionManager {
         .filter((m) => m.workspace.id === workspaceId)
         .sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))
         .map((m) => ({ id: m.id, labels: m.labels })),
+    whenSessionsLoaded: () => this.whenSessionsLoaded(),
   }
 
   async tryDeliverPageCallback(
@@ -10535,6 +11310,9 @@ export class SessionManager implements ISessionManager {
     message: string,
     options: { workspaceId: string; signal?: AbortSignal; onCommitted?: () => void },
   ): Promise<{ ok: true; durable: boolean } | { ok: false; code: PageCallbackRefusalCode }> {
+    // Background startup load (craft-agents#1113): a session that exists on
+    // disk may not be in the map yet. Only waits while that load is pending.
+    if (!this.sessions.has(sessionId)) await this.whenSessionsLoaded()
     const managed = this.sessions.get(sessionId)
     // Workspace containment is re-proven here, against live state, however the
     // caller resolved the target earlier.
@@ -10667,7 +11445,7 @@ export class SessionManager implements ISessionManager {
   async setSessionLabels(sessionId: string, labels: string[], cause?: AutomationCause): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      managed.labels = labels
+      managed.labels = this.canonicalLabels(managed.workspace.rootPath, labels) ?? []
       this.setMetadataWriteGuard(managed)
 
       this.sendEvent({
@@ -10735,27 +11513,113 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Bind or unbind a session to/from a workspace project.
-   * Pass `null` to unbind. The session's working directory is NOT changed retroactively —
-   * the project binding is only used as a default for newly created sessions.
+   * Move chats to a project (`null` = no project): `sessionId` plus `additionalSessionIds`, as
+   * checked by the RPC handler (`projectMoveSelection`). The first of them this server knows picks
+   * the workspace; unknown ids and chats of other workspaces are ignored. The chats nested under
+   * them in the list (spawned, task steps, branches) follow, except one that keeps its own project
+   * (`planProjectMove`, which also sets the `projectOverride` marker). Working directories and
+   * transcripts stay as they are. Returns the chats that changed, with what they had before (Undo).
    */
-  async setSessionProjectId(sessionId: string, projectId: string | null): Promise<void> {
-    const managed = this.sessions.get(sessionId)
-    if (managed) {
-      managed.projectId = projectId ?? undefined
-      this.setMetadataWriteGuard(managed)
-
-      this.sendEvent({
-        type: 'project_id_changed',
-        sessionId: managed.id,
-        projectId: managed.projectId ?? null,
-      }, managed.workspace.id)
-
-      this.persistSession(managed)
-      await this.flushSession(managed.id)
-      const watcher = this.configWatchers.get(managed.workspace.rootPath)
-      watcher?.notifyFileChange(`sessions/${sessionId}/session.jsonl`)
+  async setSessionProjectId(
+    sessionId: string,
+    projectId: string | null,
+    additionalSessionIds: readonly string[] = [],
+  ): Promise<ProjectMoveResult> {
+    const selected = [sessionId, ...additionalSessionIds]
+    const root = selected.map(id => this.sessions.get(id)).find(session => session !== undefined)
+    if (!root) return { moved: [] }
+    const { workspace } = root
+    if (projectId !== null) {
+      const { loadProjectById } = await import('@craft-agent/shared/projects')
+      if (!loadProjectById(workspace.rootPath, projectId)) {
+        throw new Error(`Project ${projectId} not found in workspace ${workspace.id}`)
+      }
     }
+
+    const nodes: ProjectMoveNode[] = []
+    for (const session of this.sessions.values()) {
+      if (session.workspace.id !== workspace.id) continue
+      nodes.push({
+        id: session.id,
+        // The relation the session list nests by (renderer utils/session-tree.ts listParentId)
+        listParentId: session.parentSessionId
+          ?? (session.branchFromSessionPath ? basename(session.branchFromSessionPath) : undefined),
+        projectId: session.projectId,
+        projectOverride: session.projectOverride,
+      })
+    }
+    const changes = planProjectMove(nodes, selected, projectId ?? undefined)
+    return { moved: await this.applyProjectChanges(workspace, changes) }
+  }
+
+  /**
+   * Put chats back as a project move found them (Undo of `setSessionProjectId`): exactly the
+   * given chats get the given project and marker, nothing nested follows. Chats of another
+   * workspace than `sessionId`'s are ignored; a project deleted since leaves its chats without
+   * one, as deleting it does.
+   */
+  async restoreSessionProjects(sessionId: string, states: readonly SessionProjectState[]): Promise<ProjectMoveResult> {
+    const root = this.sessions.get(sessionId) ?? states.map(state => this.sessions.get(state.id)).find(session => session !== undefined)
+    if (!root) return { moved: [] }
+    const { workspace } = root
+    const { loadProjectById } = await import('@craft-agent/shared/projects')
+    const existing = new Map<string, boolean>()
+    const projectExists = (id: string) => {
+      if (!existing.has(id)) existing.set(id, !!loadProjectById(workspace.rootPath, id))
+      return existing.get(id)!
+    }
+
+    const changes = new Map<string, ProjectChange>()
+    for (const state of states) {
+      const managed = this.sessions.get(state.id)
+      if (!managed || managed.workspace.id !== workspace.id) continue
+      const deleted = state.projectId !== null && !projectExists(state.projectId)
+      const projectId = deleted ? undefined : state.projectId ?? undefined
+      const projectOverride = !deleted && state.projectOverride ? true : undefined
+      if (managed.projectId === projectId && managed.projectOverride === projectOverride) {
+        changes.delete(state.id)
+        continue
+      }
+      changes.set(state.id, { id: state.id, projectId, projectOverride })
+    }
+    return { moved: await this.applyProjectChanges(workspace, [...changes.values()]) }
+  }
+
+  /**
+   * Apply project bindings: set them in memory, tell clients (one `project_id_changed` per chat,
+   * which the renderer applies as one batch), then save them. A chat with its messages loaded goes
+   * through the persistence queue; any other only gets its header patched, so a move never reads,
+   * parses or keeps the transcript of a chat nobody opened.
+   */
+  private async applyProjectChanges(workspace: Workspace, changes: readonly ProjectChange[]): Promise<ProjectMoveEntry[]> {
+    const moved: ProjectMoveEntry[] = []
+    const touched: ManagedSession[] = []
+    for (const change of changes) {
+      const managed = this.sessions.get(change.id)
+      if (!managed) continue
+      moved.push({ id: managed.id, previousProjectId: managed.projectId ?? null, previousOverride: managed.projectOverride === true })
+      managed.projectId = change.projectId
+      managed.projectOverride = change.projectOverride
+      this.setMetadataWriteGuard(managed)
+      touched.push(managed)
+      this.sendEvent({ type: 'project_id_changed', sessionId: managed.id, projectId: managed.projectId ?? null }, workspace.id)
+    }
+
+    const watcher = this.configWatchers.get(workspace.rootPath)
+    await mapWithConcurrency(touched, PROJECT_MOVE_WRITE_CONCURRENCY, async (managed) => {
+      if (managed.messagesLoaded) {
+        this.persistSession(managed)
+        await this.flushSession(managed.id)
+      } else {
+        // Read when the patch runs, so a later change to the same chat can't be overwritten
+        await sessionPersistenceQueue.patchHeader(workspace.rootPath, managed.id, () => ({
+          projectId: managed.projectId,
+          projectOverride: managed.projectOverride,
+        }))
+      }
+      watcher?.notifyFileChange(`sessions/${managed.id}/session.jsonl`)
+    })
+    return moved
   }
 
   /**
@@ -10850,7 +11714,7 @@ export class SessionManager implements ISessionManager {
     // the connection_changed event below keeps the renderer in sync.
     managed.taskSlug = taskSlug
     managed.taskDraft = false
-    if (reconcile?.projectId !== undefined) managed.projectId = reconcile.projectId
+    await this.moveTaskToProject(managed, reconcile?.projectId)
     if (connectionChanged) managed.llmConnection = reconcile!.llmConnection
     const renamed = Boolean(reconcile?.name && reconcile.name !== managed.name)
     if (renamed) managed.name = reconcile!.name!
@@ -10870,11 +11734,10 @@ export class SessionManager implements ISessionManager {
     this.syncAutomationSessionMetadata(managed)
 
     // One-shot board promotion: clearing taskDraft (sent as `false`, never `undefined` — undefined
-    // is dropped over the JSON wire) reveals the already-announced tile; taskSlug/projectId
-    // reconcile its metadata. `false` is falsy for the board's `if (meta.taskDraft)` skip.
-    const changes: { taskDraft: boolean; taskSlug: string; projectId?: string } = { taskDraft: false, taskSlug }
-    if (reconcile?.projectId !== undefined) changes.projectId = reconcile.projectId
-    this.sendEvent({ type: 'session_metadata_changed', sessionId, changes }, managed.workspace.id)
+    // is dropped over the JSON wire) reveals the already-announced tile; taskSlug reconciles its
+    // metadata (a project change went out as project_id_changed). `false` is falsy for the board's
+    // `if (meta.taskDraft)` skip.
+    this.sendEvent({ type: 'session_metadata_changed', sessionId, changes: { taskDraft: false, taskSlug } }, managed.workspace.id)
     if (renamed) {
       this.sendEvent({ type: 'name_changed', sessionId, name: managed.name }, managed.workspace.id)
     }
@@ -10901,9 +11764,9 @@ export class SessionManager implements ISessionManager {
    * its own path. The guard in the adopt method stays untouched.
    *
    * Returns `true` on success (including an idempotent re-bind of the same slug). Returns `false`
-   * — leaving the session untouched — when the session is missing or already bound to a *different*
-   * slug. Callers MUST treat `false` as a hard error and must NOT fall back to creating a fresh
-   * orchestrator (that would mint a duplicate tile).
+   * — leaving the session untouched — when the session is missing, is a sub-session, or is already
+   * bound to a *different* slug. Callers MUST treat `false` as a hard error and must NOT fall back
+   * to creating a fresh orchestrator (that would mint a duplicate tile).
    *
    * Unlike adopt, this reconciles `llmConnection` too (a fresh create sets it; adopt skips it) so
    * the bound tile doesn't render a stale backend.
@@ -10916,6 +11779,14 @@ export class SessionManager implements ISessionManager {
     const managed = this.sessions.get(sessionId)
     if (!managed) {
       sessionLog.warn('bindExistingSessionToTask: session not found', { sessionId, taskSlug })
+      return false
+    }
+    // Tasks are one level deep, so a sub-session can't orchestrate. Checked before the slug: the
+    // Conductor's children carry their task's slug, which the idempotent re-bind would accept.
+    if (managed.parentSessionId) {
+      sessionLog.warn('bindExistingSessionToTask: refusing a sub-session', {
+        sessionId, taskSlug, parentSessionId: managed.parentSessionId,
+      })
       return false
     }
     if (managed.taskSlug) {
@@ -10940,7 +11811,8 @@ export class SessionManager implements ISessionManager {
     // the connection_changed event below keeps the renderer in sync.
     managed.taskSlug = taskSlug
     managed.taskDraft = false
-    if (reconcile?.projectId !== undefined) managed.projectId = reconcile.projectId
+    // The tile's quick-add subtasks move with it
+    await this.moveTaskToProject(managed, reconcile?.projectId)
     if (connectionChanged) managed.llmConnection = reconcile!.llmConnection
     const renamed = Boolean(reconcile?.name && reconcile.name !== managed.name)
     if (renamed) managed.name = reconcile!.name!
@@ -10959,9 +11831,8 @@ export class SessionManager implements ISessionManager {
     // setSessionPermissionMode above, but the rename writes managed.name directly.
     this.syncAutomationSessionMetadata(managed)
 
-    const changes: { taskDraft: boolean; taskSlug: string; projectId?: string } = { taskDraft: false, taskSlug }
-    if (reconcile?.projectId !== undefined) changes.projectId = reconcile.projectId
-    this.sendEvent({ type: 'session_metadata_changed', sessionId, changes }, managed.workspace.id)
+    // A project change went out as project_id_changed (one per chat that moved)
+    this.sendEvent({ type: 'session_metadata_changed', sessionId, changes: { taskDraft: false, taskSlug } }, managed.workspace.id)
     if (renamed) {
       this.sendEvent({ type: 'name_changed', sessionId, name: managed.name }, managed.workspace.id)
     }
@@ -10977,6 +11848,21 @@ export class SessionManager implements ISessionManager {
     watcher?.notifyFileChange(`sessions/${sessionId}/session.jsonl`)
     sessionLog.info('bindExistingSessionToTask: bound existing session', { sessionId, taskSlug, renamed, modelChanged, connectionChanged, cwdChanged, modeChanged })
     return true
+  }
+
+  /**
+   * Put a task's orchestrator in the task's project (`undefined` = leave it) through the project
+   * move, so the chats nested under it (subtasks added on the board) come along. A project that
+   * doesn't exist is skipped with a warning rather than bound or failing the task.
+   */
+  private async moveTaskToProject(managed: ManagedSession, projectId: string | undefined): Promise<void> {
+    if (projectId === undefined || projectId === managed.projectId) return
+    const { loadProjectById } = await import('@craft-agent/shared/projects')
+    if (!loadProjectById(managed.workspace.rootPath, projectId)) {
+      sessionLog.warn('Task project not found, the orchestrator keeps its project', { sessionId: managed.id, projectId })
+      return
+    }
+    await this.setSessionProjectId(managed.id, projectId)
   }
 
   /**
@@ -11016,6 +11902,189 @@ export class SessionManager implements ISessionManager {
       sessionLog.info(`Session ${sessionId}: fast mode set to ${enabled}`)
       this.persistSession(managed)
     }
+  }
+
+  /**
+   * Turn coding mode on or off: the lean coding system prompt and session-tool profile.
+   * Only before the conversation starts (see {@link hasConversationStarted}); after that the UI
+   * offers to continue in a new session instead, so this throws.
+   */
+  setSessionCodingMode(sessionId: string, enabled: boolean): void {
+    const managed = this.sessions.get(sessionId)
+    if (!managed || !!managed.codingMode === enabled) return
+    if (hasConversationStarted(managed)) {
+      throw new Error('Coding mode is fixed once a session has messages. Continue in a new session to switch it.')
+    }
+
+    // Stored only when on, so sessions that never use it keep an unchanged header
+    managed.codingMode = enabled || undefined
+    managed.agent?.setAgentProfile(enabled ? 'coding' : 'default')
+
+    sessionLog.info(`Session ${sessionId}: coding mode ${enabled ? 'on' : 'off'}`)
+    this.persistSession(managed)
+    this.sendEvent({ type: 'coding_mode_changed', sessionId, codingMode: enabled }, managed.workspace.id)
+  }
+
+  /**
+   * Continue a started session in a new one with coding mode set to `codingMode` (coding mode is
+   * fixed once a conversation starts, see {@link setSessionCodingMode}). The new session keeps the
+   * working directory, model, connection, thinking level, permission mode, sources and project, and
+   * gets a summary of this conversation as one-shot hidden context on its first turn (the same
+   * handoff remote transfers use). The source session is left untouched.
+   *
+   * The summary is a model call that takes seconds, so the new session is returned at once and the
+   * summary is attached in the background (`attachHandoffSummary`); a first message sent before it
+   * is ready waits for it in `sendMessage`.
+   */
+  async continueSessionInNewSession(sessionId: string, codingMode: boolean): Promise<{ sessionId: string }> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) throw new Error(`Session ${sessionId} not found`)
+
+    const session = await this.createSession(managed.workspace.id, {
+      permissionMode: managed.permissionMode,
+      thinkingLevel: managed.thinkingLevel,
+      workingDirectory: managed.workingDirectory ?? 'none',
+      model: managed.model,
+      llmConnection: managed.llmConnection,
+      enabledSourceSlugs: managed.enabledSourceSlugs,
+      projectId: managed.projectId,
+      codingMode,
+    })
+
+    const created = this.sessions.get(session.id)
+    if (created) {
+      const pending: Promise<void> = this.attachHandoffSummary(managed, created).finally(() => {
+        if (created.pendingHandoffSummary === pending) created.pendingHandoffSummary = undefined
+      })
+      created.pendingHandoffSummary = pending
+    }
+    sessionLog.info(`Session ${sessionId}: continued in ${session.id} with coding mode ${codingMode ? 'on' : 'off'}; summarizing the conversation in the background`)
+    return { sessionId: session.id }
+  }
+
+  /** Wait for a continued session's handoff summary, at most `handoffSummaryWaitMs`. */
+  private async waitForHandoffSummary(managed: ManagedSession): Promise<void> {
+    const pending = managed.pendingHandoffSummary
+    if (!pending) return
+    const startedAt = Date.now()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const ready = await Promise.race([
+      pending.then(() => true),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), this.handoffSummaryWaitMs) }),
+    ])
+    clearTimeout(timer)
+    sessionLog.info(`Session ${managed.id}: first turn waited ${Date.now() - startedAt} ms for the previous session's summary${ready ? '' : ', starting without it'}`)
+  }
+
+  /**
+   * Summarize `source`'s conversation and give it to `target` as one-shot hidden context for its
+   * first turn (`transferredSessionSummary`). Never throws: without a summary the new session just
+   * starts without the earlier context.
+   */
+  private async attachHandoffSummary(source: ManagedSession, target: ManagedSession): Promise<void> {
+    const startedAt = Date.now()
+    try {
+      const summary = await this.generateSessionHandoffSummary(source)
+      // Deleted while the summary was generated
+      if (this.sessions.get(target.id) !== target) return
+      if (summary) {
+        target.transferredSessionSummary = summary
+        target.transferredSessionSummaryApplied = false
+        this.persistSession(target)
+        await this.flushSession(target.id)
+      }
+      sessionLog.info(`Session ${target.id}: summary of ${source.id} ${summary ? `ready (${summary.length} chars)` : 'empty'} after ${Date.now() - startedAt} ms`)
+    } catch (error) {
+      sessionLog.warn(`Session ${target.id}: summary of ${source.id} failed after ${Date.now() - startedAt} ms:`, error)
+    }
+  }
+
+  /** Coding mode: PRs pinned to a session (chat-header PR carousel), in addedAt order. */
+  getSessionBoundPrs(sessionId: string): BoundPr[] {
+    return this.sessions.get(sessionId)?.boundPrs ?? []
+  }
+
+  /**
+   * Pin a PR to a session (pr_bind). Deduped by host/owner/repo#number — re-binding an existing PR
+   * refreshes its position — then persisted. Returns the new list (addedAt order).
+   */
+  bindPrToSession(sessionId: string, pr: BoundPr): BoundPr[] {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) throw new Error(`Session ${sessionId} not found`)
+    const next = [...(managed.boundPrs ?? []).filter(p => !sameBoundPr(p, pr)), pr].sort((a, b) => a.addedAt - b.addedAt)
+    managed.boundPrs = next
+    sessionLog.info(`Session ${sessionId}: bound PR ${pr.owner}/${pr.repo}#${pr.number} (${next.length} total)`)
+    this.persistSession(managed)
+    return next
+  }
+
+  /** Remove a pinned PR from a session (pr_unbind); persists and returns the new list. */
+  unbindPrFromSession(sessionId: string, pr: { host: string; owner: string; repo: string; number: number }): BoundPr[] {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) throw new Error(`Session ${sessionId} not found`)
+    const next = (managed.boundPrs ?? []).filter(p => !sameBoundPr(p, pr))
+    // Stored only when non-empty, so sessions that never bind keep an unchanged header (like codingMode)
+    managed.boundPrs = next.length ? next : undefined
+    // An unbound PR's auto-fix goes with it
+    const monitorId = prEntryId(pr)
+    if (managed.prMonitors?.[monitorId]) {
+      const { [monitorId]: _dropped, ...rest } = managed.prMonitors
+      managed.prMonitors = Object.keys(rest).length ? rest : undefined
+    }
+    sessionLog.info(`Session ${sessionId}: unbound PR ${pr.owner}/${pr.repo}#${pr.number} (${next.length} left)`)
+    this.persistSession(managed)
+    return next
+  }
+
+  /** Coding mode: per-PR monitor state (auto-fix), keyed by PR id. */
+  getSessionPrMonitors(sessionId: string): Record<string, PrMonitorState> {
+    return this.sessions.get(sessionId)?.prMonitors ?? {}
+  }
+
+  /**
+   * Turn auto-fix (the PR card's Fix toggle) on or off for one PR of a session; persists and returns
+   * the monitors. Turning it off keeps what the last run acted on, so turning it back on only fixes
+   * feedback that is new since then.
+   */
+  setSessionPrAutoFix(sessionId: string, prId: string, enabled: boolean): Record<string, PrMonitorState> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) throw new Error(`Session ${sessionId} not found`)
+    const monitors = { ...(managed.prMonitors ?? {}) }
+    const entry: PrMonitorState = { ...(monitors[prId] ?? {}), autoFix: enabled || undefined }
+    if (entry.autoFix || entry.lastFixAt) monitors[prId] = entry
+    else delete monitors[prId]
+    managed.prMonitors = Object.keys(monitors).length ? monitors : undefined
+    sessionLog.info(`Session ${sessionId}: auto-fix ${enabled ? 'on' : 'off'} for ${prId}`)
+    this.persistSession(managed)
+    return managed.prMonitors ?? {}
+  }
+
+  /** Record an auto-fix run: when, and the review feedback (signature) it acted on. */
+  recordPrAutoFixRun(sessionId: string, prId: string, signature: string[], at: number): void {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    managed.prMonitors = { ...(managed.prMonitors ?? {}), [prId]: { ...(managed.prMonitors?.[prId] ?? {}), lastFixAt: at, lastFixSignature: signature } }
+    this.persistSession(managed)
+  }
+
+  /** A session's metadata without loading its messages (cheap, unlike getSession). */
+  getSessionSnapshot(sessionId: string): Session | null {
+    const managed = this.sessions.get(sessionId)
+    return managed ? managedToSession(managed) : null
+  }
+
+  /**
+   * Start a turn in an idle session with an app-generated notice: hidden (never a transcript bubble)
+   * and labelled as sent by Craft Agents, not the user — the same path background-task completions
+   * use. Returns false, sending nothing, when the session is missing or busy, so the caller can retry.
+   */
+  wakeIdleSessionWithNotice(sessionId: string, text: string): boolean {
+    const managed = this.sessions.get(sessionId)
+    if (!managed || managed.isProcessing) return false
+    void this.sendMessage(sessionId, labelSystemNotice(text), [], [], { hidden: true }).catch((err) => {
+      sessionLog.error(`Session ${sessionId}: failed to start a system-notice turn:`, err)
+    })
+    return true
   }
 
   /**
@@ -11171,6 +12240,7 @@ export class SessionManager implements ISessionManager {
   private async processEvent(managed: ManagedSession, event: AgentEvent): Promise<void> {
     const sessionId = managed.id
     const workspaceId = managed.workspace.id
+    this.notifySessionActivity(sessionId)
 
     switch (event.type) {
       case 'text_delta':
@@ -11190,6 +12260,47 @@ export class SessionManager implements ISessionManager {
         }
         this.sendEvent({ ...event, sessionId }, workspaceId)
         break
+
+      case 'messages_retracted': {
+        // A reply the backend took back (Claude: one the model's safeguards stopped, which a fallback
+        // model answers instead). Unfinished text went with a text_discard just before.
+        for (const turnId of event.turnIds) this.discardDelta(sessionId, turnId)
+        if (managed.streamingTurnId && event.turnIds.includes(managed.streamingTurnId)) {
+          managed.streamingText = ''
+          managed.streamingTurnId = undefined
+        }
+        const kept = withoutRetractedMessages(managed.messages, event)
+        if (kept.length !== managed.messages.length) {
+          managed.messages = kept
+          if (managed.lastFinalMessageId && !kept.some(m => m.id === managed.lastFinalMessageId)) {
+            managed.lastFinalMessageId = kept.findLast(m => m.role === 'assistant' && !m.isIntermediate)?.id
+          }
+          this.persistSession(managed)
+        }
+        this.sendEvent({ type: 'messages_retracted', sessionId, turnIds: event.turnIds, toolUseIds: event.toolUseIds }, workspaceId)
+        break
+      }
+
+      case 'model_refusal': {
+        // The model's safeguards stopped a reply: say so where it happened, and when the backend goes
+        // on with another model, make that the session's model (the model picker shows it, and picking
+        // the old one again switches back)
+        const notice: Message = {
+          id: generateMessageId(),
+          role: 'info',
+          content: event.message,
+          timestamp: this.monotonic(),
+          infoLevel: 'warning',
+        }
+        managed.messages.push(notice)
+        this.persistSession(managed)
+        this.sendEvent({ type: 'info', sessionId, message: event.message, level: 'warning', timestamp: notice.timestamp }, workspaceId)
+        if (event.fallbackModel && event.fallbackModel !== managed.model) {
+          sessionLog.info(`Session ${sessionId}: the model's safeguards stopped a reply; continuing on ${event.fallbackModel}`)
+          await this.updateSessionModel(sessionId, workspaceId, event.fallbackModel)
+        }
+        break
+      }
 
       case 'retry':
         // Retry progress is transient; do not persist it as transcript history.
@@ -11448,6 +12559,11 @@ export class SessionManager implements ISessionManager {
               ...(event.headroomOriginalBytes === undefined ? {} : { headroomOriginalBytes: event.headroomOriginalBytes }),
               ...(event.headroomCompressedBytes === undefined ? {} : { headroomCompressedBytes: event.headroomCompressedBytes }),
             }
+        // A browser_tool fill's input still holds the typed value; once the result says the
+        // field was a password, keep the value out of the transcript (stored, shown, shared).
+        const redactedToolInput = existingToolMsg
+          ? redactBrowserPasswordFills(existingToolMsg.toolName || toolName, existingToolMsg.toolInput, event.result)
+          : undefined
 
         if (existingToolMsg) {
           // Keep lightweight status text in `content` and store full payload in `toolResult` only.
@@ -11455,6 +12571,7 @@ export class SessionManager implements ISessionManager {
           existingToolMsg.toolStatus = inferredError ? 'error' : 'completed'
           existingToolMsg.isError = inferredError
           Object.assign(existingToolMsg, headroomMarker)
+          if (redactedToolInput) existingToolMsg.toolInput = redactedToolInput
           // If message doesn't have parent set, use event's parentToolUseId
           if (!existingToolMsg.parentToolUseId && event.parentToolUseId) {
             existingToolMsg.parentToolUseId = event.parentToolUseId
@@ -11486,10 +12603,11 @@ export class SessionManager implements ISessionManager {
           managed.messages.push(toolMessage)
         }
 
-        // Send event to renderer if: (a) first completion, or (b) result content changed
-        // (e.g., safety net auto-completed with empty result, then real result arrived later)
+        // Send event to renderer if: (a) first completion, (b) result content changed
+        // (e.g., safety net auto-completed with empty result, then real result arrived later),
+        // or (c) the input was redacted, so the renderer replaces its copy from tool_start
         const resultChanged = wasAlreadyComplete && formattedResult && existingToolMsg?.toolResult !== formattedResult
-        if (!wasAlreadyComplete || resultChanged) {
+        if (!wasAlreadyComplete || resultChanged || redactedToolInput) {
           // Use existing tool message timestamp, or fallback message timestamp for ordering
           const toolResultTimestamp = existingToolMsg?.timestamp ?? (managed.messages.find(m => m.toolUseId === event.toolUseId)?.timestamp)
           this.sendEvent({
@@ -11503,6 +12621,7 @@ export class SessionManager implements ISessionManager {
             isError: inferredError,
             timestamp: toolResultTimestamp,
             ...headroomMarker,
+            ...(redactedToolInput ? { toolInput: redactedToolInput } : {}),
           }, workspaceId)
         }
 
@@ -11734,6 +12853,19 @@ export class SessionManager implements ISessionManager {
         }, workspaceId)
         break
 
+      case 'task_activity': {
+        // What a running background task is doing (the chip card's live line). Only tasks with a chip
+        // (registered launches) are forwarded: a foreground subagent reports progress too.
+        const info = managed?.backgroundTaskRegistry.get(event.taskId)
+        if (!info || info.untracked) break
+        info.lastProgressAt = Date.now()
+        this.sendEvent({
+          ...event,
+          sessionId,
+        }, workspaceId)
+        break
+      }
+
       case 'task_progress':
         // Update elapsed/last-progress on the registry entry (best-effort — the
         // async-by-default path may not emit progress; the renderer derives
@@ -11773,7 +12905,7 @@ export class SessionManager implements ISessionManager {
           ? priorEntry.status === 'running' && !priorEntry.untracked
           : event.launchedHere === true
 
-        // Store output for later retrieval via getTaskOutput()
+        // Store the output file for the chip's card (getBackgroundTaskOutput) and the wake-up nudge
         if (managed) {
           managed.backgroundTaskOutputs.set(event.taskId, {
             outputFile: event.outputFile || '',
@@ -11781,8 +12913,6 @@ export class SessionManager implements ISessionManager {
             status: event.status,
             completedAt: Date.now(),
           })
-          // O(1) index for getTaskOutput() — avoids scanning all sessions
-          this.taskOutputIndex.set(event.taskId, sessionId)
 
           // Resolve the running-task registry entry to its terminal status so a
           // later "status?" query reflects reality instead of a stale "running".
@@ -11830,7 +12960,10 @@ export class SessionManager implements ISessionManager {
         // the terminal notification reaches the agent through the live stream, so
         // we skip then. Gated on keep-alive because only that mode delivers this
         // event between turns; guarded against duplicate notifications.
-        if (managed && this.keepBackgroundTasksAlive && !managed.isProcessing && launchedHereAndRunning) {
+        // A stop the user asked for from the chip is not news to report back: it wakes nothing. A task
+        // step still wakes, since its run waits for the turn that follows its background work.
+        const stoppedByUser = event.status === 'stopped' && !!priorEntry?.stopRequestedAt && !managed?.taskRunId
+        if (managed && this.keepBackgroundTasksAlive && !managed.isProcessing && launchedHereAndRunning && !stoppedByUser) {
           const taskIntent = priorEntry?.intent
           const outputFile = event.outputFile || managed.backgroundTaskOutputs.get(event.taskId)?.outputFile
           const label = taskIntent ? `"${taskIntent}"` : `task ${event.taskId}`
@@ -11849,10 +12982,12 @@ export class SessionManager implements ISessionManager {
                   `Briefly let the user know it did not complete successfully.`,
                 ].filter(Boolean).join('\n'))
             : event.status === 'completed'
+            // An agent's output file is its whole transcript (JSONL): reading it floods the context, and
+            // the SDK's task notification already carries the result.
             ? [
                 `[background-task-completed] The background agent you launched (${label}) has finished.`,
-                outputFile ? `Its full output is saved at: ${outputFile}` : '',
-                `Read that output file and present the results to the user now. Do NOT spawn another background agent — just read the file and summarize the findings inline.`,
+                `Its result is in the task notification. Present it to the user now, inline. Do NOT spawn another background agent.`,
+                outputFile ? `Its output file (${outputFile}) is the agent's full transcript: do not read it whole; if the notification lacks something, read only its end.` : '',
               ].filter(Boolean).join('\n')
             : [
                 `[background-task-${event.status}] The background agent you launched (${label}) ended with status "${event.status}".`,
@@ -11867,7 +13002,10 @@ export class SessionManager implements ISessionManager {
           // Ride the normal turn machinery (resume + persistence). `hidden: true`
           // keeps the nudge out of the transcript — the agent's response (the
           // presented result) renders as a normal assistant turn.
-          void this.sendMessage(sessionId, nudge, [], [], { hidden: true }).catch((err) => {
+          // It rides in as a user message, so say plainly that nobody typed it: agents took
+          // these for the user speaking, mid-task (found 2026-10-11).
+          const framed = labelSystemNotice(nudge)
+          void this.sendMessage(sessionId, framed, [], [], { hidden: true }).catch((err) => {
             sessionLog.error(`[bg-lifecycle] failed to surface completed task ${event.taskId}:`, err)
           })
         }
@@ -11875,11 +13013,6 @@ export class SessionManager implements ISessionManager {
       }
 
       case 'shell_backgrounded':
-        // Store the command for later process killing
-        if (event.command && managed) {
-          managed.backgroundShellCommands.set(event.shellId, event.command)
-          sessionLog.info(`Stored command for shell ${event.shellId}: ${event.command.slice(0, 50)}...`)
-        }
         // Track the agent's background command like a background agent (its shell id is the task
         // id its completion notification carries): real start time and intent in status queries,
         // and its completion can wake an idle session.
@@ -12036,9 +13169,8 @@ export class SessionManager implements ISessionManager {
           // Each API call sends the full conversation history, so we use the latest value
           managed.tokenUsage.inputTokens = event.usage.inputTokens
           // outputTokens and costUsd are accumulated across all turns (total session usage)
-          managed.tokenUsage.outputTokens += event.usage.outputTokens
+          addTurnUsage(managed.tokenUsage, event.usage)
           managed.tokenUsage.totalTokens = managed.tokenUsage.inputTokens + managed.tokenUsage.outputTokens
-          managed.tokenUsage.costUsd += event.usage.costUsd ?? 0
           // Cache tokens reflect current state, not accumulated
           managed.tokenUsage.cacheReadTokens = event.usage.cacheReadTokens ?? 0
           managed.tokenUsage.cacheCreationTokens = event.usage.cacheCreationTokens ?? 0
@@ -12095,7 +13227,24 @@ export class SessionManager implements ISessionManager {
     }
   }
 
-  private sendEvent(event: SessionEvent, workspaceId?: string): void {
+  private readonly turnCompleteListeners = new Set<(sessionId: string) => void>()
+
+  onTurnComplete(listener: (sessionId: string) => void): () => void {
+    this.turnCompleteListeners.add(listener)
+    return () => this.turnCompleteListeners.delete(listener)
+  }
+
+  /** `exclude`: a client id that doesn't get it. */
+  private sendEvent(event: SessionEvent, workspaceId?: string, exclude?: string): void {
+    if (event.type === 'complete') {
+      for (const listener of this.turnCompleteListeners) {
+        try {
+          listener(event.sessionId)
+        } catch (error) {
+          sessionLog.warn('turn-complete listener failed:', error)
+        }
+      }
+    }
     if (!this.eventSink) {
       sessionLog.warn('Cannot send event - no event sink')
       return
@@ -12106,7 +13255,7 @@ export class SessionManager implements ISessionManager {
       return
     }
 
-    this.eventSink(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId }, event)
+    this.eventSink(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId, ...(exclude && { exclude }) }, event)
   }
 
   /**
@@ -12210,7 +13359,7 @@ export class SessionManager implements ISessionManager {
     // in another. One resolver now, shared with the desktop webhook executor and
     // Page callbacks, and containment is a property of the lookup rather than a
     // check each caller has to remember.
-    const sessionId = resolveWorkspaceSessionTarget(this.sessionTargetLookup, workspaceId, action.target)
+    const sessionId = await resolveLoadedWorkspaceSessionTarget(this.sessionTargetLookup, workspaceId, action.target)
     if (!sessionId) {
       await this.appendSessionActionHistory(workspaceRootPath, action, sessionActionOutcome.targetNotFound, false, {
         target: action.target,
@@ -12249,7 +13398,11 @@ export class SessionManager implements ISessionManager {
     }
 
     if (action.type === 'send-message') {
-      await this.sendMessage(sessionId, action.message ?? '')
+      const outcome = await this.sendMessageWithOutcome(sessionId, action.message ?? '')
+      if (!outcome.ok) {
+        await this.appendSessionActionHistory(workspaceRootPath, action, sessionActionOutcome.error(outcome.error), false, { sessionId })
+        return
+      }
       await this.appendSessionActionHistory(workspaceRootPath, action, sessionActionOutcome.sendMessage, true, { sessionId })
       return
     }
@@ -12706,7 +13859,7 @@ export class SessionManager implements ISessionManager {
       return { sessionId: session.id }
     }
 
-    await this.sendMessage(session.id, prompt, undefined, undefined, {
+    const sendOutcome = await this.sendMessageWithOutcome(session.id, prompt, undefined, undefined, {
       skillSlugs: resolved?.skillSlugs,
     })
 
@@ -12728,6 +13881,9 @@ export class SessionManager implements ISessionManager {
       await this.ensureMessagesLoaded(completed)
       errorCount = completed.messages.filter((m) => m.role === 'error').length
     }
+    // A turn that failed without writing an error-role message (setup failure
+    // under the no-throw contract) still counts as one error.
+    if (!sendOutcome.ok && errorCount === 0) errorCount = 1
 
     return { sessionId: session.id, errorCount }
   }
@@ -12795,7 +13951,11 @@ export class SessionManager implements ISessionManager {
   // Export / Import / Dispatch
   // ============================================
 
-  private async generateRemoteTransferSummary(managed: ManagedSession): Promise<string | null> {
+  /**
+   * Summarize a session's conversation for a handoff into a fresh session: remote transfer and
+   * "continue in a new session" (coding mode switch). Null when there is nothing to summarize.
+   */
+  private async generateSessionHandoffSummary(managed: ManagedSession): Promise<string | null> {
     await this.ensureMessagesLoaded(managed)
 
     const messages = managed.messages
@@ -12808,13 +13968,66 @@ export class SessionManager implements ISessionManager {
 
     if (messages.length === 0) return null
 
-    const workspaceRootPath = managed.workspace.rootPath
+    const agent = this.createUtilityAgent(managed.workspace, {
+      id: `${managed.id}-remote-transfer-summary`,
+      llmConnection: managed.llmConnection,
+      model: managed.model,
+      managed,
+    })
+    try {
+      // On the session's own connection or not at all: without postInit the CLI started from
+      // process.env, which holds another session's credentials, or none (the user's own login).
+      const { authInjected, authWarning } = await agent.postInit()
+      if (!authInjected) {
+        sessionLog.warn(`[handoff] No summary for ${managed.id}: ${authWarning ?? 'no credentials'}`)
+        return null
+      }
+      return await generateConversationSummary(messages, agent.runMiniCompletion.bind(agent))
+    } finally {
+      agent.destroy()
+    }
+  }
+
+  /**
+   * One completion outside any session, for Crafty's Rewrite and Translate: a throwaway agent on
+   * the given connection (else the workspace's default) and its mini model, with no tools,
+   * destroyed after. Nothing is stored, and no session appears in the list.
+   */
+  async runUtilityCompletion(
+    workspaceId: string,
+    prompt: string,
+    options: { llmConnection?: string; model?: string } = {},
+  ): Promise<string> {
+    const workspace = getWorkspaceByNameOrId(workspaceId)
+    if (!workspace) throw new Error(`Workspace ${workspaceId} not found`)
+    const agent = this.createUtilityAgent(workspace, { id: `utility-${randomUUID()}`, ...options })
+    try {
+      // As for handoff summaries: without postInit the CLI would run on process.env's credentials
+      const { authInjected, authWarning } = await agent.postInit()
+      if (!authInjected) throw new Error(authWarning ?? 'This connection has no credentials.')
+      const text = await agent.runMiniCompletion(prompt)
+      if (!text) throw new Error('The model returned no text.')
+      return text
+    } finally {
+      agent.destroy()
+    }
+  }
+
+  /**
+   * A throwaway agent for one completion (a handoff summary, Crafty's one-shots): the connection
+   * resolved as for a session, its mini model, headless. `managed` is the session it works for,
+   * if any (its folders and permission mode). The caller runs `postInit()` and destroys it.
+   */
+  private createUtilityAgent(
+    workspace: ManagedSession['workspace'],
+    options: { id: string; llmConnection?: string; model?: string; managed?: ManagedSession },
+  ): AgentInstance {
+    const workspaceRootPath = workspace.rootPath
     const wsConfig = loadWorkspaceConfig(workspaceRootPath)
-    const defaultModel = wsConfig?.defaults?.model
     const backendContext = resolveBackendContext({
-      sessionConnectionSlug: managed.llmConnection,
+      sessionConnectionSlug: options.llmConnection,
       workspaceDefaultConnectionSlug: wsConfig?.defaults?.defaultLlmConnection,
-      managedModel: managed.model || defaultModel,
+      managedModel: options.model || wsConfig?.defaults?.model,
     })
 
     const miniModel = backendContext.connection
@@ -12826,22 +14039,23 @@ export class SessionManager implements ISessionManager {
       ...(miniModel ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: miniModel } : {}),
     }
 
-    const agent = createBackendFromResolvedContext({
+    const managed = options.managed
+    return createBackendFromResolvedContext({
       context: backendContext,
       hostRuntime: buildBackendHostRuntimeContext(),
       coreConfig: {
-        workspace: managed.workspace,
+        workspace,
         session: {
-          id: `${managed.id}-remote-transfer-summary`,
+          id: options.id,
           workspaceRootPath,
           createdAt: Date.now(),
           lastUsedAt: Date.now(),
-          workingDirectory: managed.workingDirectory,
-          sdkCwd: managed.sdkCwd,
-          model: managed.model,
-          llmConnection: managed.llmConnection,
-          permissionMode: managed.permissionMode,
-          previousPermissionMode: managed.previousPermissionMode,
+          workingDirectory: managed?.workingDirectory,
+          sdkCwd: managed?.sdkCwd,
+          model: options.model,
+          llmConnection: options.llmConnection,
+          permissionMode: managed?.permissionMode,
+          previousPermissionMode: managed?.previousPermissionMode,
         },
         miniModel,
         envOverrides,
@@ -12849,12 +14063,6 @@ export class SessionManager implements ISessionManager {
       },
       providerOptions: { piAuthProvider: backendContext.connection?.piAuthProvider },
     })
-
-    try {
-      return await generateConversationSummary(messages, agent.runMiniCompletion.bind(agent))
-    } finally {
-      agent.destroy()
-    }
   }
 
   async exportRemoteSessionTransfer(sessionId: string, workspaceId: string): Promise<RemoteSessionTransferPayload | null> {
@@ -12877,7 +14085,7 @@ export class SessionManager implements ISessionManager {
     this.persistSession(managed)
     await sessionPersistenceQueue.flush(this.writeKeyFor(managed))
 
-    const summary = await this.generateRemoteTransferSummary(managed)
+    const summary = await this.generateSessionHandoffSummary(managed)
     if (!summary) {
       sessionLog.warn(`[dispatch] Failed to generate remote transfer summary for ${sessionId}`)
       return null
@@ -13023,13 +14231,15 @@ export class SessionManager implements ISessionManager {
       permissionMode: header.permissionMode,
       previousPermissionMode: header.previousPermissionMode,
       sessionStatus: header.sessionStatus,
-      labels: header.labels,
+      labels: this.canonicalLabels(workspaceRootPath, header.labels),
       enabledSourceSlugs: header.enabledSourceSlugs,
       workingDirectory: header.workingDirectory,
       model: header.model,
       llmConnection: header.llmConnection,
       connectionLocked: header.connectionLocked,
       thinkingLevel: header.thinkingLevel,
+      // Keeps the SDK session (and its pinned prompt/tool profile) when not forked, so the mode travels with it
+      codingMode: header.codingMode,
       hidden: header.hidden,
       transferredSessionSummary: header.transferredSessionSummary,
       transferredSessionSummaryApplied: header.transferredSessionSummaryApplied,

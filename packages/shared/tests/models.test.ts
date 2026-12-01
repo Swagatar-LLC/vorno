@@ -13,6 +13,7 @@ import {
   getModelSupportsFastMode,
   normalizeDeprecatedModelId,
   isAdaptiveThinkingAlwaysOnModel,
+  getDefaultSummarizationModel,
 } from '../src/config/models.ts';
 
 describe('isClaudeModel', () => {
@@ -171,8 +172,25 @@ describe('Sonnet registry', () => {
     expect(ids).toContain('claude-sonnet-4-6');
   });
 
-  it('resolves "Sonnet" shortName to Sonnet 5', () => {
-    expect(getModelIdByShortName('Sonnet')).toBe('claude-sonnet-5');
+  it('resolves "Sonnet" shortName to Sonnet 5.5', () => {
+    expect(getModelIdByShortName('Sonnet')).toBe('claude-sonnet-5-5');
+  });
+
+  it('registers the 5.5 Sonnet and Haiku as adaptive-only, 1M-context models', () => {
+    for (const id of ['claude-sonnet-5-5', 'claude-haiku-5-5']) {
+      expect(getModelContextWindow(id)).toBe(1_000_000);
+      expect(isAdaptiveThinkingAlwaysOnModel(id)).toBe(true);
+      expect(isAdaptiveThinkingAlwaysOnModel(`pi/${id}`)).toBe(true);
+      expect(isAdaptiveThinkingAlwaysOnModel(`us.anthropic.${id}`)).toBe(true);
+    }
+    expect(getModelDisplayName('claude-haiku-5-5')).toBe('Haiku 5.5');
+    // Previous generations keep accepting `thinking: disabled`.
+    expect(isAdaptiveThinkingAlwaysOnModel('claude-sonnet-5')).toBe(false);
+    expect(isAdaptiveThinkingAlwaysOnModel('claude-haiku-4-5-20251001')).toBe(false);
+  });
+
+  it('makes Haiku 5.5 the default summarization model', () => {
+    expect(getDefaultSummarizationModel()).toBe('claude-haiku-5-5');
   });
 
   it('exposes Sonnet 5 metadata', () => {
@@ -204,8 +222,8 @@ describe('Claude 5 generation registry presence', () => {
     expect(getModelById('claude-fable-5')).toBeDefined();
   });
 
-  it('resolves "Fable" shortName to 5.1 (newest first)', () => {
-    expect(getModelIdByShortName('Fable')).toBe('claude-fable-5-1');
+  it('resolves "Fable" shortName to the newest Fable (5.2 since upstream v0.16.2)', () => {
+    expect(getModelIdByShortName('Fable')).toBe('claude-fable-5-2');
   });
 
   it('keeps adaptive-thinking-always-on detection for Fable 5.1', () => {
@@ -220,6 +238,7 @@ describe('isAdaptiveThinkingAlwaysOnModel', () => {
       'us.anthropic.claude-opus-5-5', 'eu.anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5',
       // Region prefixes the Bedrock tables do not list still resolve by suffix.
       'au.anthropic.claude-opus-5-5', 'pi/jp.anthropic.claude-opus-5-5',
+      'claude-fable-5-2', 'pi/claude-fable-5-2', 'us.anthropic.claude-fable-5-2',
       'claude-fable-5-1', 'claude-fable-5', 'pi/claude-fable-5-1',
     ]) {
       expect(isAdaptiveThinkingAlwaysOnModel(id)).toBe(true);

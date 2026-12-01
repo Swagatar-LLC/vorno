@@ -1,6 +1,9 @@
 import type { ComponentEntry, CategoryGroup, Category } from './types'
 import { onboardingComponents } from './onboarding'
+import { workspaceComponents } from './workspaces'
 import { chatComponents } from './chat'
+import { chatHeaderComponents } from './chat-header'
+import { chatPanelComponents } from './chat-panel'
 import { turnCardComponents, fullscreenOverlayComponents } from './turn-card'
 import { turnCardModesComponents } from './turn-card-modes'
 import { messagesComponents } from './messages'
@@ -11,6 +14,7 @@ import { iconComponents } from './icons'
 import { oauthComponents } from './oauth'
 import { toastsComponents } from './toasts'
 import { sessionListComponents } from './session-list'
+import { subSessionsComponents } from './sub-sessions'
 import { projectColorsComponents } from './project-colors'
 import { editPopoverComponents } from './edit-popover'
 import { automationComponents } from './automations'
@@ -26,25 +30,37 @@ import { imageSupportComponents } from './image-support'
 import { mobileWebUIComponents } from './mobile-webui'
 import { kanbanComponents } from './kanban'
 import { taskEditorComponents } from './task-editor'
+import { primitivesComponents } from './primitives'
+import { chatStartersComponents } from './chat-starters'
+import { fileLinkOpenMenuComponents } from './file-link-open-menu'
+import { craftyComponents } from './crafty'
 
 export * from './types'
 
 export const componentRegistry: ComponentEntry[] = [
+  ...primitivesComponents,
+  ...chatStartersComponents,
   ...mobileWebUIComponents,
   ...apiKeyInputComponents,
   ...onboardingComponents,
+  ...workspaceComponents,
+  ...chatHeaderComponents,
+  ...chatPanelComponents,
   ...chatComponents,
   ...turnCardComponents,
   ...turnCardModesComponents,
   ...fullscreenOverlayComponents,
   ...messagesComponents,
   ...inputComponents,
+  ...craftyComponents,
   ...toastsComponents,
   ...slashCommandComponents,
   ...markdownComponents,
+  ...fileLinkOpenMenuComponents,
   ...iconComponents,
   ...oauthComponents,
   ...sessionListComponents,
+  ...subSessionsComponents,
   ...kanbanComponents,
   ...taskEditorComponents,
   ...projectColorsComponents,
@@ -61,7 +77,7 @@ export const componentRegistry: ComponentEntry[] = [
 ]
 
 export function getCategories(): CategoryGroup[] {
-  const categoryOrder: Category[] = ['Mobile WebUI', 'Automations', 'Onboarding', 'Agent Setup', 'Chat', 'Island', 'Browser', 'Planner', 'Custom Shadows', 'Session List', 'Kanban', 'Entity Lists', 'Edit Popover', 'Turn Cards', 'TurnCard Modes', 'Fullscreen', 'Chat Messages', 'Chat Inputs', 'Toast Messages', 'Markdown', 'Icons', 'OAuth', 'Messaging']
+  const categoryOrder: Category[] = ['Primitives', 'Mobile WebUI', 'Automations', 'Onboarding', 'Agent Setup', 'Settings', 'Chat', 'Island', 'Browser', 'Planner', 'Custom Shadows', 'Session List', 'Sub Sessions', 'Kanban', 'Entity Lists', 'Edit Popover', 'Turn Cards', 'TurnCard Modes', 'Fullscreen', 'Chat Messages', 'Chat Inputs', 'Crafty', 'Toast Messages', 'Markdown', 'Icons', 'OAuth', 'Messaging']
   const categoryMap = new Map<Category, ComponentEntry[]>()
 
   for (const entry of componentRegistry) {
@@ -69,8 +85,9 @@ export function getCategories(): CategoryGroup[] {
     categoryMap.set(entry.category, [...existing, entry])
   }
 
-  return categoryOrder
-    .filter(name => categoryMap.has(name))
+  // A category missing from the order still shows, after the listed ones (it used to vanish)
+  const unlisted = [...categoryMap.keys()].filter(name => !categoryOrder.includes(name))
+  return [...categoryOrder.filter(name => categoryMap.has(name)), ...unlisted]
     .map(name => ({
       name,
       components: categoryMap.get(name)!,

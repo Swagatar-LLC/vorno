@@ -2,7 +2,7 @@
  * `automations:test` prompt env expansion — regression guard.
  *
  * The real dispatch path (PromptHandler) runs every prompt through
- * `expandEnvVars(prompt, buildEnvFromPayload(event, payload))`. The "Run test"
+ * `expandEnvVars(prompt, buildPromptEnv(event, payload))`. The "Run test"
  * RPC did not, so it handed the model the raw text. A `WebhookReceived` router
  * prompt that says "read the file at $CRAFT_WEBHOOK_PAYLOAD_PATH" therefore
  * arrived with that literal in it, the model had no path to Read, its attempt

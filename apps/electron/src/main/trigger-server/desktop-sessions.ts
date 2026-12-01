@@ -148,6 +148,11 @@ export function createDesktopSessionRoute(deps: DesktopSessionDeps): NonNullable
                   // SessionManager skips `complete` when a queued message follows and
                   // starts that message's turn: ours is over.
                   push({ type: 'complete' }, true);
+                } else if (e.freshTurn === true && !waitingForOwnTurn && ownTurnStarted) {
+                  // A1 D4: another message started a brand-new turn (upstream emits no
+                  // `complete` when it starts during our turn-end steps). Steers and
+                  // queued messages never carry freshTurn. Our usage payload is lost.
+                  push({ type: 'complete' }, true);
                 }
                 return;
               }

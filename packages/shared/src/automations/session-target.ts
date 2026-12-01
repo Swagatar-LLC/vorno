@@ -39,6 +39,28 @@ export interface WorkspaceSessionSummary {
 export interface WorkspaceSessionLookup {
   /** Sessions in ONE workspace, most-recently-active first. */
   getSessions(workspaceId: string): WorkspaceSessionSummary[];
+  /**
+   * Settles once the host's startup session load has populated `getSessions`
+   * (resolves at once if no load is in progress). Session discovery runs in
+   * the background after startup returns (craft-agents#1113), so a lookup
+   * without this reports a session that exists as not found. Optional only so
+   * a literal test lookup need not state it; SessionManager provides it.
+   */
+  whenSessionsLoaded?(): Promise<void>;
+}
+
+/**
+ * {@link resolveWorkspaceSessionTarget} after the host's session load has
+ * settled. Every caller that resolves a target against a live SessionManager
+ * should use this, so none of them can read the map mid-startup.
+ */
+export async function resolveLoadedWorkspaceSessionTarget(
+  lookup: WorkspaceSessionLookup,
+  workspaceId: string,
+  target: SessionTargetSelector,
+): Promise<string | null> {
+  await lookup.whenSessionsLoaded?.();
+  return resolveWorkspaceSessionTarget(lookup, workspaceId, target);
 }
 
 /**

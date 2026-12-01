@@ -94,6 +94,8 @@ export interface StoredConfig {
   keepBackgroundAgentsAlive?: boolean;  // fork(PLAN-011): Keep background subagents alive across turns (default: true; env CRAFT_KEEP_BG_AGENTS_ALIVE overrides)
   // Logging
   logLevel?: 'error' | 'warn' | 'info' | 'debug';  // fork(PLAN-015): production file-log level (default: 'info'; env CRAFT_LOG_LEVEL overrides)
+  autoCompactWindow?: number;  // Auto-compact when the context reaches this many tokens (100000–1000000), in Claude and Pi sessions. Unset: each SDK's default, near the model's full window (1M on Opus 5.5)
+  subagentModel?: SubagentModel;  // Claude: model for subagents whose call names none (never above the session's model). Unset: same as the session
   // Token optimization
   rtkEnabled?: boolean;  // Route Bash commands through rtk to compress tool output (default: false). https://github.com/rtk-ai/rtk
   rtkExcludeCommands?: string[];  // Base commands never routed through rtk, e.g. ["grep", "cat"] (default: none)
@@ -695,6 +697,56 @@ export function setEnable1MContext(enabled: boolean): void {
   const config = loadStoredConfig();
   if (!config) return;
   config.enable1MContext = enabled;
+  saveConfig(config);
+}
+
+/**
+ * Get the Claude auto-compact window in tokens, or undefined for the SDK default.
+ * The SDK compacts near min(window, model limit). Its default is the model's full window, and the
+ * CLI runs first-party Opus with 1M even when enable1MContext is off, so a long session re-reads up
+ * to ~1M tokens on every call. A smaller window trades more compactions for cheaper calls; subagents
+ * inherit it. Only integers the CLI accepts (100K–1M) are returned.
+ */
+export function getAutoCompactWindow(): number | undefined {
+  const value = loadStoredConfig()?.autoCompactWindow;
+  return Number.isInteger(value) && value! >= 100_000 && value! <= 1_000_000 ? value : undefined;
+}
+
+/** Set the Claude auto-compact window; `null` (or a value outside 100K–1M) restores the SDK default. */
+export function setAutoCompactWindow(tokens: number | null): void {
+  const config = loadStoredConfig();
+  if (!config) return;
+  if (tokens !== null && Number.isInteger(tokens) && tokens >= 100_000 && tokens <= 1_000_000) {
+    config.autoCompactWindow = tokens;
+  } else {
+    delete config.autoCompactWindow;
+  }
+  saveConfig(config);
+}
+
+/** Models a subagent can be moved to, cheapest first (the Agent tool's `model` aliases). */
+export const SUBAGENT_MODELS = ['haiku', 'sonnet'] as const;
+export type SubagentModel = typeof SUBAGENT_MODELS[number];
+
+/**
+ * Get the model for Claude subagents whose Agent call names none, or undefined to run them on the
+ * session's model (the SDK default). Subagents re-read their context on every step, so running
+ * them on the session's model (often Opus) is a large share of a session's cost.
+ */
+export function getSubagentModel(): SubagentModel | undefined {
+  const value = loadStoredConfig()?.subagentModel;
+  return SUBAGENT_MODELS.includes(value as SubagentModel) ? value : undefined;
+}
+
+/** Set the default subagent model; `null` runs subagents on the session's model. */
+export function setSubagentModel(model: SubagentModel | null): void {
+  const config = loadStoredConfig();
+  if (!config) return;
+  if (model && SUBAGENT_MODELS.includes(model)) {
+    config.subagentModel = model;
+  } else {
+    delete config.subagentModel;
+  }
   saveConfig(config);
 }
 
@@ -2795,7 +2847,8 @@ function ensureDefaultLlmConnection(config: StoredConfig): boolean {
  * Called on app startup (async operation, credentials use encrypted storage).
  *
  * Migration mapping:
- * - claude_oauth::global → llm_oauth::claude-max
+ * - claude_oauth::global refresh token → the Claude connection with the same access token
+ * - claude_oauth::global → llm_oauth::claude-max (when claude-max would read it)
  * - anthropic_api_key::global → llm_api_key::anthropic-api
  *
  * After successful migration, legacy credentials are deleted to prevent
@@ -2805,12 +2858,18 @@ export async function migrateLegacyCredentials(): Promise<void> {
   const manager = getCredentialManager();
   const debug = (await import('../utils/debug.ts')).debug;
 
+  // Claude connections whose refresh token was left only in claude_oauth::global
+  const { restoreClaudeOAuthRefreshTokens, usesLegacyClaudeOAuthSlot } = await import('../auth/state.ts');
+  await restoreClaudeOAuthRefreshTokens(manager);
+
   // Migrate Claude OAuth: claude_oauth::global → llm_oauth::claude-max
   const legacyClaudeOAuth = await manager.getClaudeOAuthCredentials();
   if (legacyClaudeOAuth?.accessToken) {
-    // Only migrate if llm_oauth::claude-max doesn't exist yet
+    // Only migrate if llm_oauth::claude-max doesn't exist yet, and only into the
+    // connection that would read the slot: every sign-in used to write it, so it
+    // can hold another connection's account.
     const existingLlmOAuth = await manager.getLlmOAuth('claude-max');
-    if (!existingLlmOAuth) {
+    if (!existingLlmOAuth && await usesLegacyClaudeOAuthSlot(manager, 'claude-max')) {
       await manager.setLlmOAuth('claude-max', {
         accessToken: legacyClaudeOAuth.accessToken,
         refreshToken: legacyClaudeOAuth.refreshToken,

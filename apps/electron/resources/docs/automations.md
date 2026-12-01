@@ -11,6 +11,7 @@ This guide explains how to configure automations in Vorno to automate workflows 
 Automations allow you to trigger actions automatically when specific events occur in Vorno. You can:
 - Send prompts to create agent sessions based on events
 - Send webhook HTTP requests to external services (Slack, Discord, custom APIs, etc.)
+- Run scripts from the workspace (Bun, Node or Python) with the event data in `CRAFT_*` environment variables
 - Execute actions on a schedule using cron expressions
 - Automate workflows based on permission mode changes, flags, or session status changes
 
@@ -27,7 +28,7 @@ Automations are configured in `automations.json` at the root of your workspace:
 ```bash
 vorno-cli automation list
 vorno-cli automation get <id>
-vorno-cli automation create --event UserPromptSubmit --prompt "..."
+vorno-cli automation create --event LabelAdd --matcher "^urgent$" --prompt "..."
 vorno-cli automation update <id> --json '{...}'
 vorno-cli automation enable <id>
 vorno-cli automation disable <id>
@@ -64,8 +65,8 @@ vorno-cli automation validate
 
 | Event | Trigger | Match Value |
 |-------|---------|-------------|
-| `LabelAdd` | Label added to session | Label ID (e.g., `bug`, not `Bug`) |
-| `LabelRemove` | Label removed from session | Label ID (e.g., `bug`, not `Bug`) |
+| `LabelAdd` | Label added to session | The label entry: the ID for a plain label (`bug`, not `Bug`), `id::value` for a valued one (`priority::3`; match it with `^priority(::|$)`) |
+| `LabelRemove` | Label removed from session | The label entry, as for `LabelAdd` |
 | `LabelConfigChange` | Label configuration changed | Always matches |
 | `PermissionModeChange` | Permission mode changed | New mode name |
 | `FlagChange` | Session flagged/unflagged | `true` or `false` |
@@ -92,27 +93,11 @@ vorno-cli automation validate
 > in full at load, taking every matcher inside it with it. Validation reports
 > this as an error naming the block and how many matchers were lost.
 
-### Agent Events (passed to Claude SDK)
-
-| Event | Trigger | Match Value |
-|-------|---------|-------------|
-| `PreToolUse` | Before a tool executes | Tool name |
-| `PostToolUse` | After a tool executes successfully | Tool name |
-| `PostToolUseFailure` | After a tool execution fails | Tool name |
-| `Notification` | Notification received | - |
-| `UserPromptSubmit` | User submits a prompt | - |
-| `SessionStart` | Session starts | - |
-| `SessionEnd` | Session ends | - |
-| `Stop` | Agent stops | - |
-| `SubagentStart` | Subagent spawned | - |
-| `SubagentStop` | Subagent completes | - |
-| `PreCompact` | Before context compaction | - |
-| `PermissionRequest` | Permission requested | - |
-| `Setup` | Initial setup | - |
+> **Only these events run actions.** Agent hook events such as `PreToolUse`, `PostToolUse`, `UserPromptSubmit` or `Stop` are not automation triggers: `automations.json` still accepts them, but no action ever runs for them. Do not create automations on them.
 
 ## Action Types
 
-There are exactly **six** action types. Anything else is not a valid action —
+There are exactly **seven** action types. Anything else is not a valid action —
 see [Session Actions](#session-actions) below, and [Validation](#validation) for
 what happens if you invent one.
 
@@ -120,12 +105,13 @@ what happens if you invent one.
 |--------|------|
 | `prompt` | Creates a session and sends it a prompt |
 | `webhook` | Sends an outbound HTTP request |
+| `script` | Runs a script from the workspace (see [Script Actions](#script-actions)) |
 | `set-status` | Changes a session's status |
 | `set-labels` | Adds/removes labels on a session |
 | `send-message` | Injects a message into a live session |
 | `apply-context` | Activates a named [context profile](#context-profiles) on a session |
 
-All six work on **any** event.
+All seven work on **any** event.
 
 ### Prompt Actions
 
@@ -147,7 +133,7 @@ Send a prompt to Vorno (creates a new session for scheduled prompts).
 
 **Features:**
 - Use `@mentions` to reference sources or skills
-- Environment variables are expanded (e.g., `$CRAFT_LABEL`)
+- The event's `CRAFT_*` variables are expanded (e.g., `$CRAFT_LABEL`); no other environment variables, so `$HOME` or an API key expands to nothing
 
 **LLM Connection & Model:** Optionally specify which AI provider and model to use for the created session. If omitted, the workspace default connection and model are used.
 
@@ -267,8 +253,9 @@ one** of `id` or `label`:
 { "session": { "label": "deploy-target" } }
 ```
 
-Both fields support `$VAR` environment expansion and `$.jsonpath` extraction
-from the webhook body, so the target can come from the request itself:
+Both fields support `CRAFT_*` event variables (such as `$CRAFT_SESSION_ID`) and
+`$.jsonpath` extraction from the webhook body, so the target can come from the
+request itself. Values from the body are inserted once and never re-expanded:
 
 ```json
 { "session": { "id": "$.body.session_id" } }
@@ -528,9 +515,52 @@ A refusal is never silent — it is logged with the matcher, the reason, and the
 specifics (the depth reached, the offending rule). If a rule seems to have
 stopped firing, that log is the first place to look.
 
+### Script Actions
+
+Run a script that lives in the workspace. No session is created and no model is called, so script actions are the way to do deterministic work when an event fires: pull data, write a log, or call another program.
+
+```json
+{
+  "type": "script",
+  "script": "scripts/log-label.ts",
+  "args": ["--verbose"],
+  "runtime": "bun",
+  "timeoutMs": 60000
+}
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `type` | `"script"` | Required | Action type |
+| `script` | string | Required | Script path relative to the workspace root. Absolute paths and paths that leave the workspace (also through symlinks) are rejected. |
+| `args` | string[] | `[]` | Extra arguments passed after the script path |
+| `runtime` | `"bun"` \| `"node"` \| `"python3"` | `"bun"` | Runtime the script runs under |
+| `timeoutMs` | number | `60000` | Per-run timeout, clamped to 1,000–900,000 ms (15 min). The script gets SIGTERM, then SIGKILL if it doesn't exit. |
+| `page` | string | - | Slug of the page this script refreshes: adds the `CRAFT_PAGE_*` variables and records the run on the page (see [pages.md](./pages.md)) |
+
+**How a script runs:**
+- It is spawned directly with its arguments, never through a shell, so `$(...)`, pipes and redirects are not interpreted.
+- The working directory is the workspace root.
+- The environment contains only `HOME` (on Windows, the basic system variables such as `USERPROFILE` and `TEMP`), the event's `CRAFT_*` variables (see [Environment Variables](#environment-variables)), `CRAFT_WORKSPACE_PATH`, and any `CRAFT_*` variables exported in your shell profile. There is **no `PATH`** and no credentials, so call other programs by absolute path (e.g. `/usr/bin/osascript`).
+- Runs of the same automation never overlap: if the previous run is still going, the new one is skipped and recorded as skipped in the history.
+- The exit code, stdout and stderr are recorded in the automation history (truncated).
+
+Example script (`scripts/log-label.ts`, run by Bun):
+
+```ts
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const session = process.env.CRAFT_SESSION_NAME ?? process.env.CRAFT_SESSION_ID;
+const line = `${new Date().toISOString()} ${process.env.CRAFT_EVENT} ${process.env.CRAFT_LABEL} (${session})\n`;
+appendFileSync(join(process.env.CRAFT_WORKSPACE_PATH!, 'label-log.txt'), line);
+```
+
+> **Page data on a schedule:** to refresh a Page's data, give the page a `refresh` spec (`refresh: { cron, script }`) instead of writing a `SchedulerTick` automation. See "Scheduled refresh" in [pages.md](./pages.md); it uses the same script runner.
+
 ## Environment Variables
 
-Both prompt and webhook actions support variable expansion using `$VAR` or `${VAR}` syntax.
+Prompt and webhook actions expand `$VAR` and `${VAR}` in their fields; a value is inserted as it is and never expanded again. Script actions receive the same variables as environment variables (`process.env.CRAFT_LABEL`, `os.environ["CRAFT_LABEL"]`, …).
 
 ### System Variables (CRAFT_*)
 
@@ -548,7 +578,7 @@ These are automatically set by the automation system based on the triggering eve
 
 | Event | Variable | Description |
 |-------|----------|-------------|
-| `LabelAdd` / `LabelRemove` | `$CRAFT_LABEL` | The label that was added/removed |
+| `LabelAdd` / `LabelRemove` | `$CRAFT_LABEL` | The label entry that was added/removed (`bug`, `priority::3`) |
 | `PermissionModeChange` | `$CRAFT_OLD_MODE`, `$CRAFT_NEW_MODE` | Previous and new permission mode |
 | `FlagChange` | `$CRAFT_IS_FLAGGED` | `true` or `false` |
 | `SessionStatusChange` | `$CRAFT_OLD_STATE`, `$CRAFT_NEW_STATE` | Previous and new status |
@@ -1211,8 +1241,10 @@ A single automation can have both prompt and webhook actions. They execute in or
 
 Automations are validated when:
 1. The workspace is loaded
-2. You edit automations.json (via PreToolUse hook)
+2. You change automations with the `craft-agent automation` CLI (a direct Write/Edit of `automations.json` is redirected to the CLI, which validates before writing)
 3. You run `config_validate` with target `automations` or `all`
+
+**An invalid automation only stops itself.** When the file is loaded, each automation is checked on its own: one that fails (an unknown action type such as the removed `command`, a bad cron or regex, an unknown event) is skipped and the others keep running. The Automations screen marks it **Not running** and its page says why; agent-event automations get the same mark, because they never run. If `automations.json` isn't valid JSON, nothing new can load: the last loaded automations keep running and the screen shows the parse error.
 
 **Using config_validate:**
 
@@ -1318,7 +1350,7 @@ To protect against runaway automations (e.g., an automation that indirectly trig
 | `SchedulerTick` | 60 (1/sec) |
 | `WebhookReceived` | 600 — a workspace-wide bus cap; each hook is additionally gated at the receiver, 60/min by default (`rateLimit.perMinute`, plus `burst`) |
 | `ContextThresholdReached` | 120 (at most two per session — `warn`, then `danger` — and the per-session latch is written before the bus is asked, so a drop here would be permanent) |
-| All others (`LabelAdd`, `FlagChange`, `PreToolUse`, etc.) | 10 |
+| All other events (`LabelAdd`, `FlagChange`, etc.) | 10 |
 
 When a limit is hit, further events of that type are **silently dropped** for the remainder of the 60-second window. A warning is logged. The window resets automatically.
 
@@ -1342,11 +1374,12 @@ narrower guards that engage first and report why — see
    guard refused it (`skipped:*`) — not that it fired and failed. The entry text
    names which.
 3. **Check event name** — must be exact (e.g., `LabelAdd`, not `labeladd` or `LabelAdded`)
-4. **Check matcher** — regex must match the event value. Note an *absent* `matcher`
+4. **Check the event is supported** — only the events under [Supported Events](#supported-events) run actions; hook events such as `PreToolUse` or `Stop` never do
+5. **Check matcher** — regex must match the event value. Note an *absent* `matcher`
    matches everything, so a rule firing too often usually means a mis-keyed filter.
-5. **Check `enabled`** — `"disabled": true` does nothing; the real key is `"enabled": false`
-6. **Check cron** — for SchedulerTick, verify the cron expression with an online tool
-7. **Check logs** — look for `[automations]`, `[AutomationSystem]`, or `[Scheduler]`
+6. **Check `enabled`** — `"disabled": true` does nothing; the real key is `"enabled": false`
+7. **Check cron** — for SchedulerTick, verify the cron expression with an online tool
+8. **Check logs** — look for `[automations]`, `[AutomationSystem]`, or `[Scheduler]`
 
 ### Automation fires but nothing happens
 
@@ -1361,6 +1394,13 @@ A dispatch record with `ok: true` only means the action was *dispatched*.
   `deferred:target-not-found`, `skipped:rate-limited`, …) in
   [Session Actions → Outcomes](#outcomes). A rule that worked and then quietly
   stopped is most often `skipped:self-trigger` or `skipped:rate-limited`.
+
+### Script not running
+
+1. **Check the path** - `script` must be relative to the workspace root and stay inside it
+2. **Check the history** - The automation history shows the exit code, stdout and stderr of each run; a run marked skipped means the previous run was still going
+3. **Check programs it calls** - Scripts get no `PATH`; call other programs by absolute path
+4. **Check the timeout** - Long-running scripts are stopped after `timeoutMs` (default 60 s)
 
 ### Prompt not creating session
 

@@ -23,7 +23,7 @@
  * mirror at cold load and nowhere else; in particular, never hand one of these
  * records to anything that serializes for the wire.
  */
-export { listSessionsWithPendingPlan } from './storage.ts'
+export { listSessionsWithPendingPlan, listSessionsWithPendingPlanAsync } from './storage.ts'
 
 /**
  * Attach commit hooks to the SHARED persistence queue, for the few suites that

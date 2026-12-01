@@ -198,6 +198,39 @@ describe('chat', () => {
     expect(await collect(h.chat('mine'))).toEqual([{ type: 'text_delta', text: 'both', turnId: undefined }, { type: 'complete' }]);
   });
 
+  test('a fresh turn (freshTurn) for another message started during our turn-end ends ours (A1 D4)', async () => {
+    let mine: string | undefined;
+    const s = setup({ sendMessage: async (_id, _c, o) => {
+      mine = o?.optimisticMessageId;
+      s.emit({ type: 'user_message', sessionId: 's1', message: { content: 'a' } as never, status: 'accepted', optimisticMessageId: mine, freshTurn: true });
+      s.emit({ type: 'text_delta', sessionId: 's1', delta: 'A' });
+      // B starts during A's turn-end steps: upstream emits no `complete` for A.
+      s.emit({ type: 'user_message', sessionId: 's1', message: { content: 'b' } as never, status: 'accepted', optimisticMessageId: 'b-id', freshTurn: true });
+      s.emit({ type: 'text_delta', sessionId: 's1', delta: 'B' });
+      s.emit({ type: 'complete', sessionId: 's1' });
+    } });
+    const h = await s.create();
+    expect(await collect(h.chat('a'))).toEqual([{ type: 'text_delta', text: 'A', turnId: undefined }, { type: 'complete' }]);
+  });
+
+  test('a Pi-style steer (accepted, not queued, no freshTurn) during our turn does not end it', async () => {
+    let mine: string | undefined;
+    const s = setup({ sendMessage: async (_id, _c, o) => {
+      mine = o?.optimisticMessageId;
+      s.emit({ type: 'user_message', sessionId: 's1', message: { content: 'a' } as never, status: 'accepted', optimisticMessageId: mine, freshTurn: true });
+      s.emit({ type: 'text_delta', sessionId: 's1', delta: 'A1' });
+      s.emit({ type: 'user_message', sessionId: 's1', message: { content: 'steer', isQueued: false } as never, status: 'accepted', optimisticMessageId: 'steer-id' });
+      s.emit({ type: 'text_delta', sessionId: 's1', delta: 'A2' });
+      s.emit({ type: 'complete', sessionId: 's1' });
+    } });
+    const h = await s.create();
+    expect(await collect(h.chat('a'))).toEqual([
+      { type: 'text_delta', text: 'A1', turnId: undefined },
+      { type: 'text_delta', text: 'A2', turnId: undefined },
+      { type: 'complete' },
+    ]);
+  });
+
   test('session_deleted ends the stream with an error', async () => {
     const s = setup();
     const h = await s.create();

@@ -7,6 +7,8 @@ import {
   getSessionSafeAllowedToolNames,
   getSessionSafeBlockedToolNames,
   getToolDefsAsJsonSchema,
+  CODING_PROFILE_TOOLS,
+  CODING_ONLY_TOOLS,
 } from './tool-defs.ts';
 
 describe('session tool filtering helpers', () => {
@@ -103,6 +105,8 @@ describe('session tool filtering helpers', () => {
     expect(blocked.has('source_oauth_trigger')).toBe(true);
     expect(blocked.has('source_credential_prompt')).toBe(true);
     expect(blocked.has('spawn_session')).toBe(true);
+    // Writes the project's MEMORY.md
+    expect(blocked.has('project_memory_append')).toBe(true);
 
     // Pages: reads are Explore-safe, mutations are not
     expect(allowed.has('list_pages')).toBe(true);
@@ -111,6 +115,14 @@ describe('session tool filtering helpers', () => {
     expect(blocked.has('update_page')).toBe(true);
     expect(blocked.has('write_page_data')).toBe(true);
     expect(blocked.has('delete_page')).toBe(true);
+  });
+
+  it('MCP source resource and prompt tools are read-only and Explore-safe', () => {
+    const allowed = getSessionSafeAllowedToolNames({ prefix: 'mcp__session__' });
+    for (const name of ['source_list_resources', 'source_read_resource', 'source_list_prompts', 'source_get_prompt']) {
+      expect(allowed.has(`mcp__session__${name}`)).toBe(true);
+      expect(SESSION_TOOL_DEFS.some(d => d.name === name && d.executionMode === 'registry' && d.readOnly === true)).toBe(true);
+    }
   });
 
   it('safe-mode helpers support MCP prefixing', () => {
@@ -123,4 +135,89 @@ describe('session tool filtering helpers', () => {
     expect(blockedPrefixed.has('mcp__session__source_oauth_trigger')).toBe(true);
     expect(blockedPrefixed.has('mcp__session__spawn_session')).toBe(true);
   });
+
+  describe('agent profile', () => {
+    const names = (options?: Parameters<typeof getSessionToolDefs>[0]) => getSessionToolDefs(options).map(d => d.name);
+
+    it('default profile: every tool except the Coding-only PR tools', () => {
+      expect(names({ profile: 'default' })).toEqual(names());
+      expect(names({ profile: 'default', includeDecide: true })).toEqual(names({ includeDecide: true }));
+      expect(names({ includeDecide: true })).toEqual(SESSION_TOOL_DEFS.map(d => d.name).filter(name => !CODING_ONLY_TOOLS.has(name)));
+      expect([...CODING_ONLY_TOOLS]).toEqual(['pr_status', 'pr_bind', 'pr_unbind', 'pr_set_auto_merge']);
+      for (const name of CODING_ONLY_TOOLS) {
+        expect(names()).not.toContain(name);
+        expect(CODING_PROFILE_TOOLS[name]).toBe('always'); // offered in every Coding session instead
+      }
+    });
+
+    it('keeps only the always-on coding tools in a bare coding session', () => {
+      const pages = ['list_pages', 'get_page', 'create_page', 'update_page', 'write_page_data', 'delete_page'];
+      // pr_set_auto_merge stays registered but is withheld while PR_AUTO_MERGE_AVAILABLE is false (P1)
+      const prTools = ['pr_status', 'pr_bind', 'pr_unbind'];
+      expect(names({ profile: 'coding' })).toEqual([
+        'SubmitPlan', 'mermaid_validate', 'source_test', 'transform_data', 'send_developer_feedback', 'call_llm', 'spawn_session',
+        'browser_tool', ...pages, ...prTools, 'get_session_info', 'list_sessions', 'list_background_tasks',
+      ]);
+      expect(names({ profile: 'coding', includeDeveloperFeedback: false })).toEqual(names({ profile: 'coding' }).filter(name => name !== 'send_developer_feedback'));
+    });
+
+    it('keeps the browser behind its setting', () => {
+      expect(names({ profile: 'coding', includeBrowser: false })).not.toContain('browser_tool');
+      expect(names({ profile: 'coding', includeBrowser: false })).toContain('create_page');
+    });
+
+    it('adds the other source tools only with enabled sources, project memory only with a project', () => {
+      const withSources = names({ profile: 'coding', hasEnabledSources: true });
+      expect(withSources).toContain('source_oauth_trigger');
+      expect(withSources).toContain('source_list_resources');
+      expect(withSources).not.toContain('project_memory_append');
+
+      const withProject = names({ profile: 'coding', hasProject: true });
+      expect(withProject).toContain('project_memory_append');
+      expect(withProject).not.toContain('source_oauth_trigger');
+      // source_test loads a source enabled after the session's tools were fixed, so it can't wait for one
+      expect(withProject).toContain('source_test');
+    });
+
+    it('drops desktop-workflow tools even when their own flags are on', () => {
+      const coding = names({ profile: 'coding', includeDecide: true, includeBrowser: true, hasEnabledSources: true, hasProject: true });
+      for (const dropped of ['set_session_labels', 'set_session_status', 'archive_session', 'create_task', 'send_agent_message', 'decide', 'update_user_preferences', 'render_template', 'script_sandbox', 'config_validate']) {
+        expect(coding).not.toContain(dropped);
+      }
+      expect(coding.every(name => name in CODING_PROFILE_TOOLS)).toBe(true);
+    });
+
+    it('lists only tools that exist in the registry', () => {
+      const registered = new Set(SESSION_TOOL_DEFS.map(d => d.name));
+      expect(Object.keys(CODING_PROFILE_TOOLS).filter(name => !registered.has(name))).toEqual([]);
+    });
+
+    it('applies the same filter to the JSON Schema view (Pi)', () => {
+      const pi = getToolDefsAsJsonSchema({ prefix: 'mcp__session__', profile: 'coding' }).map(d => d.name);
+      expect(pi).toEqual(names({ profile: 'coding' }).map(name => `mcp__session__${name}`));
+    });
+  });
+
+  it('hides browser_tool when includeBrowser is false', () => {
+    expect(getSessionToolDefs().some(d => d.name === 'browser_tool')).toBe(true);
+    expect(getSessionToolDefs({ includeBrowser: false }).some(d => d.name === 'browser_tool')).toBe(false);
+  });
+});
+
+describe('PR auto-merge host gate (P1: PR_AUTO_MERGE_AVAILABLE is false)', () => {
+  const read = ['pr_status', 'pr_bind', 'pr_unbind'];
+  for (const profile of [undefined, 'default', 'coding'] as const) {
+    it(`withholds pr_set_auto_merge from the ${profile ?? 'unset'} profile (Claude and Pi views), keeps the read-only PR tools`, () => {
+      const claude = getSessionToolDefs({ profile }).map(d => d.name);
+      const pi = getToolDefsAsJsonSchema({ profile, prefix: 'mcp__session__' }).map(d => d.name);
+      expect(claude).not.toContain('pr_set_auto_merge');
+      expect(pi).not.toContain('mcp__session__pr_set_auto_merge');
+      if (profile === 'coding') {
+        for (const name of read) {
+          expect(claude).toContain(name);
+          expect(pi).toContain(`mcp__session__${name}`);
+        }
+      }
+    });
+  }
 });

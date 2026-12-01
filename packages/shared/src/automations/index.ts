@@ -4,7 +4,6 @@
  * Slim barrel file that re-exports from decomposed modules:
  * - types.ts: All type definitions
  * - validation.ts: Config validation functions
- * - sdk-bridge.ts: SDK environment variable building
  * - utils.ts: Shared utilities (toSnakeCase, expandEnvVars, etc.)
  * - automation-system.ts: AutomationSystem facade (main entry point)
  * - event-bus.ts: WorkspaceEventBus
@@ -50,6 +49,8 @@ export type {
   SessionAction,
   PendingSessionAction,
   AutomationsValidationResult,
+  AutomationLoadIssue,
+  AutomationsLenientLoadResult,
   SdkAutomationInput,
   SdkAutomationCallback,
   SdkAutomationCallbackMatcher,
@@ -69,6 +70,7 @@ export { APP_EVENTS, AGENT_EVENTS } from './types.ts';
 
 export {
   validateAutomationsConfig,
+  loadAutomationsConfigLenient,
   validateAutomationsContent,
   validateAutomations,
   // fork(PLAN-030)
@@ -82,16 +84,10 @@ export {
 } from './validation.ts';
 
 // ============================================================================
-// SDK Bridge
-// ============================================================================
-
-export { buildEnvFromSdkInput } from './sdk-bridge.ts';
-
-// ============================================================================
 // Utilities
 // ============================================================================
 
-export { parsePromptReferences, buildScriptEnv, buildBaseScriptEnv, buildEnvFromPayload, expandEnvVars, type ScriptEnvOptions } from './utils.ts';
+export { parsePromptReferences, buildScriptEnv, buildBaseScriptEnv, buildPromptEnv, expandEnvVars, type ScriptEnvOptions } from './utils.ts';
 
 // ============================================================================
 // Re-exports from sub-modules
@@ -105,9 +101,6 @@ export { AutomationsConfigSchema, AutomationConditionSchema, TimeConditionSchema
 
 // Condition evaluator
 export { evaluateConditions, type ConditionContext } from './conditions.ts';
-
-// Security utilities
-export { sanitizeForShell } from './security.ts';
 
 // Webhook execution utilities
 export { executeWebhookRequest, executeWithRetry, createWebhookHistoryEntry, createPromptHistoryEntry, createOutcomeHistoryEntry, createMissedHistoryEntry, createConfigDiagnosticHistoryEntry, type ExecuteWebhookOptions, type RetryConfig } from './webhook-utils.ts';
@@ -199,6 +192,7 @@ export { sessionActionOutcome } from './session-action-outcome.ts';
 // webhook executor and Page session callbacks
 export {
   resolveWorkspaceSessionTarget,
+  resolveLoadedWorkspaceSessionTarget,
   type WorkspaceSessionLookup,
   type WorkspaceSessionSummary,
 } from './session-target.ts';
