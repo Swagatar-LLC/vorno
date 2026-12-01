@@ -1,7 +1,7 @@
 ---
 id: PLAN-058
 title: Integrate upstream v0.15.0 through v0.16.2
-status: planned
+status: in-progress
 direction: DIR-05
 owner: jh
 created: 2026-11-30
@@ -67,3 +67,4 @@ a merge commit, never squashed.
 
 - `2026-11-30` — created in `planned/`. Jeff authorized shipping the migration
   recommended by PR #242's planning assessment; scoping decided by Wren.
+- `2026-11-30` — moved from planned to in-progress: integration writer M1 (t_9d42c513) started the merge.

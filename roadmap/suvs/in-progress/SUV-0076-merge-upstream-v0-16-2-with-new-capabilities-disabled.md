@@ -1,7 +1,7 @@
 ---
 id: SUV-0076
 title: Merge upstream v0.16.2 with new capabilities disabled
-status: planned
+status: in-progress
 plan: PLAN-058
 direction: DIR-05
 owner: jh
@@ -50,3 +50,4 @@ capability unavailable.
 ## Status log
 
 - `2026-11-30` — created in `planned/`
+- `2026-11-30` — moved from planned to in-progress: integration writer M1 (t_9d42c513) started the merge.
