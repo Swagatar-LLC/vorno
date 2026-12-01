@@ -2547,6 +2547,8 @@ export class PiAgent extends BaseAgent {
     this._sessionToolContext = null;
     // Pool clients are owned by the main process — don't close them here.
     this.killSubprocess();
+    // PiAgent does not call super.destroy(), so it retires the memory provider itself.
+    void this.disposeMemoryProvider();
     this.debug('PiAgent destroyed');
   }
 
@@ -2558,7 +2560,7 @@ export class PiAgent extends BaseAgent {
     }
 
     this._sessionToolContext = null;
-    await this.killSubprocessGracefully();
+    await Promise.all([this.killSubprocessGracefully(), this.disposeMemoryProvider()]);
     this.debug('PiAgent disposed for restart');
   }
 
