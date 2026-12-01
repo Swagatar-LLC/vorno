@@ -9123,6 +9123,15 @@ export class SessionManager implements ISessionManager {
         // only a send holding the slot claims the session.
         throw new Error(`Replay of ${existingMessageId} found session ${sessionId} busy`)
       }
+      if (pageCallback) {
+        // Structural backstop for "delivered iff reported delivered". The
+        // guard above refuses on the same predicate as this branch
+        // (pageCallbackRefusal), so this is unreachable; if the two ever drift,
+        // the callback is refused here before anything is pushed or persisted
+        // rather than silently queued while its caller is told it was refused.
+        sessionLog.error(`sendMessage: page callback reached the queue branch for ${sessionId}; refusing`)
+        return
+      }
       const connection = resolveSessionConnection(managed.llmConnection, undefined)
       // Fallback to 'steer' when no connection is resolvable — preserves
       // today's exact behavior (call redirect, take whatever it returns).
@@ -9227,8 +9236,10 @@ export class SessionManager implements ISessionManager {
         // processNextQueuedMessage is identical.
         // Stripped: a queued message is replayed on a later turn, and the
         // callback seam's guard and commit hook belong to THIS attempt only.
-        // (A callback never reaches here — its guard refuses a processing
-        // session — but the strip is structural rather than reliant on that.)
+        // (A callback never reaches here: the guard refuses a processing,
+        // accepted-turn-pending or replay-due session, and the queue branch
+        // returns early for a callback as a backstop. The strip stays
+        // structural rather than reliant on either.)
         // Upstream pushes `payload` bare; the fork keeps the persistable-options
         // narrowing so a replay cannot carry a live callback handle.
         payload.options = toPersistableSendOptions(options)

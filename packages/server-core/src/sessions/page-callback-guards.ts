@@ -30,6 +30,10 @@ export type { PageSessionRefusalCode as PageCallbackRefusalCode };
 export interface PageCallbackTargetState {
   workspace: { id: string; rootPath: string };
   isProcessing: boolean;
+  /** Set between a callback's commit and its turn's `setProcessing`. */
+  pageCallbackTurnPendingToken?: symbol;
+  /** Queued replays that are due and hold the session (reserveQueueReplay). */
+  pendingQueueReplays?: number;
   isArchived?: boolean;
   sessionStatus?: string;
 }
@@ -111,6 +115,14 @@ export function pageCallbackRefusal(
   // the two; a user's own send deliberately keeps that behavior, a page does
   // not get it.
   if (target.isProcessing) return 'session-busy';
+
+  // Not processing, but `sendMessage` would still take its queue branch: an
+  // accepted turn is pending, or a queued replay is due and holds the session
+  // (upstream's `behindQueuedMessages`). A callback admitted here would be
+  // persisted and run later as a queued turn while the caller is told it was
+  // refused. Same predicate the queue branch uses, so the two cannot disagree.
+  if (target.pageCallbackTurnPendingToken !== undefined) return 'session-busy';
+  if ((target.pendingQueueReplays ?? 0) > 0) return 'session-busy';
 
   return null;
 }

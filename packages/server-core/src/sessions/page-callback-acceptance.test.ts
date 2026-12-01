@@ -8,7 +8,7 @@
  * A fake cannot get that wrong, so a fake cannot prove it right.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -16,6 +16,7 @@ import {
   getPendingPlanExecution,
   getSessionFilePath,
   setPendingPlanExecution,
+  sessionPersistenceQueue,
   writeSessionJsonl,
   type StoredSession,
 } from '@craft-agent/shared/sessions'
@@ -25,6 +26,7 @@ import {
 // one here would test a managed session the host never actually builds; this
 // is the same import `SessionManager` itself uses.
 import { listSessionsWithPendingPlan as listSessions } from '@craft-agent/shared/sessions/internal'
+import * as backendFactory from '../../../shared/src/agent/backend/factory.ts'
 import { SessionManager, createManagedSession } from './SessionManager.ts'
 
 const WORKSPACE_ID = 'ws_callback'
@@ -969,4 +971,146 @@ describe('tryDeliverPageCallback (real SessionManager)', () => {
     expect(callbackReachable.match(/\bawait\b/g) ?? []).toHaveLength(1)
     expect(callbackReachable).toContain('await this.ensureMessagesLoaded(managed)')
   })
+})
+
+/**
+ * A page callback must never land in sendMessage's queue branch. When a queued
+ * replay is due on an idle session (`pendingQueueReplays > 0`), upstream's
+ * admission queues any send behind it; a callback there would be persisted and
+ * run as a turn while `tryDeliverPageCallback` reported it refused. Invariant:
+ * delivered iff reported delivered. The callback is refused as `session-busy`
+ * before anything commits, and a retry once the replay has drained is
+ * delivered exactly once and reported committed.
+ */
+describe('page callback behind a due queued replay', () => {
+  const WS = 'ws_cb_replay'
+  type Any = any // eslint-disable-line @typescript-eslint/no-explicit-any
+  let root: string
+  let sm: SessionManager
+  let inner: Any
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'cb-replay-'))
+    mkdirSync(join(root, 'statuses'), { recursive: true })
+    sm = new SessionManager()
+    inner = sm as Any
+    spyOn(backendFactory, 'resolveSessionConnection').mockReturnValue({ providerType: 'pi', midStreamBehavior: 'queue' } as Any)
+  })
+
+  afterEach(() => {
+    mock.restore()
+    sessionPersistenceQueue.reopenAfterFlushAll()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  function seed(id: string, opts: { cold?: boolean; diskMessages?: Any[] } = {}) {
+    const filePath = getSessionFilePath(root, id)
+    mkdirSync(dirname(filePath), { recursive: true })
+    writeSessionJsonl(filePath, {
+      id, workspaceRootPath: root, name: 'cb', sessionStatus: 'todo',
+      createdAt: Date.now(), lastUsedAt: Date.now(), messages: opts.diskMessages ?? [],
+    } as unknown as StoredSession)
+    const managed = createManagedSession(
+      { id, name: 'cb', sessionStatus: 'todo', createdAt: Date.now() },
+      { id: WS, name: 'cb', rootPath: root, createdAt: Date.now() } as never,
+    ) as Any
+    managed.messageQueue = []
+    if (!opts.cold) { managed.messagesLoaded = true; managed.messages = [] }
+    inner.sessions.set(id, managed)
+    return managed
+  }
+
+  function gatedAgent() {
+    const calls: string[] = []
+    const gates: Array<PromiseWithResolvers<void>> = []
+    const agent = {
+      getModel: () => 'claude-sonnet-4-6',
+      setAllSources: () => {},
+      getSessionId: () => 'sdk-session',
+      chat: async function* (message: string) {
+        const gate = Promise.withResolvers<void>()
+        calls.push(message)
+        gates.push(gate)
+        await gate.promise
+        yield { type: 'complete' }
+      },
+    }
+    inner.getOrCreateAgent = async () => agent
+    return { calls, gates }
+  }
+
+  async function until(cond: () => boolean, label: string, ms = 4000) {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      if (cond()) return
+      await new Promise(r => setTimeout(r, 2))
+    }
+    throw new Error(`timed out waiting for: ${label}`)
+  }
+  const tick = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)) }
+  const pageText = (m: Any) => m.messages.filter((x: Any) => x.content === 'page button text').length
+
+  /** Hold onProcessingStopped's tail open at its first await (browser visuals clear). */
+  function holdStopTail() {
+    const held: Array<PromiseWithResolvers<void>> = []
+    let armed = true
+    inner.getBrowserPaneManagerForSession = () => ({
+      clearVisualsForSession: async () => {
+        if (!armed) return
+        const g = Promise.withResolvers<void>()
+        held.push(g)
+        await g.promise
+      },
+      unbindAllForSession: () => {},
+    })
+    return { held, disarm: () => { armed = false; held.forEach(h => h.resolve()) } }
+  }
+
+  async function retryDeliversOnce(m: Any, calls: string[], gates: Array<PromiseWithResolvers<void>>) {
+    let committed = false
+    const retry = await sm.tryDeliverPageCallback(m.id, 'page button text', { workspaceId: WS, onCommitted: () => { committed = true } })
+    expect(retry.ok).toBe(true)
+    expect(committed).toBe(true)
+    await until(() => calls.includes('page button text'), 'retry turn')
+    gates[gates.length - 1]!.resolve()
+    await until(() => !m.isProcessing, 'idle after retry'); await tick()
+    expect(pageText(m)).toBe(1)
+    expect(calls.filter(c => c === 'page button text').length).toBe(1)
+  }
+
+  it('cold session holding a recovered queued message: refused as busy, nothing persisted, retry delivered once', async () => {
+    const m = seed('cb_cold', { cold: true, diskMessages: [{ type: 'user', id: 'm-q', content: 'queued before quit', isQueued: true, timestamp: 1 }] })
+    const { calls, gates } = gatedAgent()
+    let committed = false
+    const result = await sm.tryDeliverPageCallback(m.id, 'page button text', { workspaceId: WS, onCommitted: () => { committed = true } })
+    expect(result).toEqual({ ok: false, code: 'session-busy' })
+    expect(committed).toBe(false)
+    await until(() => calls.length >= 1, 'recovered replay turn')
+    gates[0]!.resolve()
+    await until(() => !m.isProcessing && (m.pendingQueueReplays ?? 0) === 0, 'replay drained'); await tick()
+    expect(pageText(m)).toBe(0)
+    expect(calls).toEqual(['queued before quit'])
+    await retryDeliversOnce(m, calls, gates)
+  }, 20000)
+
+  it('warm session between a turn ending and its queued replay claiming: refused as busy, retry delivered once', async () => {
+    const m = seed('cb_warm')
+    const { calls, gates } = gatedAgent()
+    const tail = holdStopTail()
+    const pA = sm.sendMessage(m.id, 'A')
+    await until(() => calls.length === 1, 'A running')
+    await sm.sendMessage(m.id, 'queued user msg')
+    gates[0]!.resolve()
+    await until(() => tail.held.length === 1, 'A tail held')
+    expect(m.isProcessing).toBe(false)
+    const result = await sm.tryDeliverPageCallback(m.id, 'page button text', { workspaceId: WS })
+    expect(result).toEqual({ ok: false, code: 'session-busy' })
+    tail.disarm()
+    await until(() => calls.length === 2, 'replay'); gates[1]!.resolve()
+    await pA
+    await until(() => !m.isProcessing && (m.pendingQueueReplays ?? 0) === 0, 'replay drained'); await tick()
+    expect(pageText(m)).toBe(0)
+    expect(calls).toEqual(['A', 'queued user msg'])
+    await retryDeliversOnce(m, calls, gates)
+  }, 20000)
 })
