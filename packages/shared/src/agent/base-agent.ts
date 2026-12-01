@@ -436,6 +436,25 @@ export abstract class BaseAgent implements AgentBackend {
     return this._memoryProvider;
   }
 
+  private _memoryDisposal: Promise<void> | null = null;
+
+  /**
+   * Retire this agent's memory provider (issue #195). Every teardown path
+   * calls it; repeat calls return the same promise, which never rejects, so
+   * the provider is disposed exactly once and callers that need the worker
+   * gone (restart, shutdown) can await it.
+   */
+  disposeMemoryProvider(): Promise<void> {
+    this._memoryDisposal ??= (async () => {
+      try {
+        await this._memoryProvider.dispose?.();
+      } catch (error) {
+        this.debug(`Failed to dispose memory provider: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    })();
+    return this._memoryDisposal;
+  }
+
   /** The effective memory config read at session start, as a copy. */
   getMemoryConfig(): MemoryConfig {
     return { ...this._memoryConfig };
@@ -1007,6 +1026,7 @@ ${formattedMessages}
     this.permissionManager.clearWhitelists();
     this.sourceManager.resetSeenSources();
     this.usageTracker.reset();
+    void this.disposeMemoryProvider();
 
     // Disconnect MCP pool to avoid connection leaks
     if (this.config.mcpPool) {

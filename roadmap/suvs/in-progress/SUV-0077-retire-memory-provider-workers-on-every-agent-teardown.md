@@ -1,7 +1,7 @@
 ---
 id: SUV-0077
 title: Retire memory-provider workers on every agent teardown
-status: planned
+status: in-progress
 plan: PLAN-051
 direction: DIR-05
 owner: jh
@@ -42,3 +42,4 @@ the owned worker process exits and is reaped (issue #195).
 ## Status log
 
 - `2026-11-30` — created in `planned/`
+- 2026-11-30 — moved from planned to in-progress: fix on branch jh/2026-11-30_issue-195-memory-workers (factory card I2)

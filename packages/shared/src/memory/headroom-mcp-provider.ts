@@ -237,6 +237,14 @@ export class HeadroomMcpMemoryProvider implements MemoryProvider {
   private client: CraftMcpClient | null = null;
   private capabilities: MemoryProviderCapabilities | null = null;
   private probing: Promise<MemoryProviderCapabilities> | null = null;
+  /** The client a probe is still handshaking or probing with; `dispose()` closes it too. */
+  private pendingClient: CraftMcpClient | null = null;
+  /**
+   * Disposal is terminal (issue #195): once set, no call may start a worker.
+   * BaseAgent's post-turn save is unawaited and can land after teardown.
+   */
+  private disposed = false;
+  private disposal: Promise<void> | null = null;
 
   constructor(private readonly options: HeadroomMcpProviderOptions) {}
 
@@ -295,6 +303,9 @@ export class HeadroomMcpMemoryProvider implements MemoryProvider {
    * per settings-panel render.
    */
   private async probe(): Promise<MemoryProviderCapabilities> {
+    if (this.disposed) {
+      return this.buildCapabilities('absent', ['This memory provider has been disposed.']);
+    }
     if (this.capabilities) return this.capabilities;
     if (this.probing) return this.probing;
 
@@ -307,12 +318,18 @@ export class HeadroomMcpMemoryProvider implements MemoryProvider {
         ]);
       }
 
+      // Exactly one outcome keeps the worker: a `ready` probe on a provider
+      // that is still live. Every other exit (missing tools, an error result,
+      // a throw, a timeout, disposal mid-probe) closes it in `finally`, so the
+      // worker never outlives the answer that says it is unusable.
+      let client: CraftMcpClient | null = null;
+      let keep = false;
       try {
-        const client = this.buildClient(pythonPath);
+        client = this.buildClient(pythonPath);
+        this.pendingClient = client;
         const tools = await withTimeout(client.listTools(), OPERATION_TIMEOUT_MS, 'tools/list');
         const names = new Set(tools.map((tool) => tool.name));
         if (!names.has(SEARCH_TOOL) || !names.has(SAVE_TOOL)) {
-          await client.close().catch(() => {});
           return this.buildCapabilities('absent', [
             `Headroom's memory server did not advertise ${SEARCH_TOOL} and ${SAVE_TOOL}.`,
           ]);
@@ -326,7 +343,9 @@ export class HeadroomMcpMemoryProvider implements MemoryProvider {
         );
         const { isError, text } = flattenToolText(probeResult);
 
-        this.client = client;
+        if (this.disposed) {
+          return this.buildCapabilities('absent', ['This memory provider has been disposed.']);
+        }
 
         if (isError) {
           // Not every failing probe is a provisioning problem, and reporting
@@ -351,18 +370,26 @@ export class HeadroomMcpMemoryProvider implements MemoryProvider {
           ].filter(Boolean));
         }
 
+        keep = true;
+        this.client = client;
         return this.buildCapabilities('ready', []);
       } catch (error) {
         debug('[memory] headroom-mcp probe failed:', error);
         return this.buildCapabilities('absent', [
           `Could not start Headroom's memory server: ${String(error)}`,
         ]);
+      } finally {
+        if (this.pendingClient === client) this.pendingClient = null;
+        if (client && !keep) {
+          await client.close().catch((error) => debug('[memory] headroom-mcp close after probe failed:', error));
+        }
       }
     })();
 
-    this.capabilities = await this.probing;
+    const capabilities = await this.probing;
     this.probing = null;
-    return this.capabilities;
+    if (!this.disposed) this.capabilities = capabilities;
+    return capabilities;
   }
 
   private buildCapabilities(
@@ -415,6 +442,7 @@ export class HeadroomMcpMemoryProvider implements MemoryProvider {
     if (!('client' in gate)) return gate as MemoryResult<readonly MemoryRecord[]>;
 
     try {
+      this.assertLive();
       const result = await withTimeout(
         gate.client.callTool(SEARCH_TOOL, {
           query: request.query,
@@ -441,6 +469,7 @@ export class HeadroomMcpMemoryProvider implements MemoryProvider {
       for (const fact of request.facts) {
         const content = (fact.content ?? '').trim();
         if (content === '') continue;
+        this.assertLive();
         const result = await withTimeout(
           gate.client.callTool(SAVE_TOOL, {
             content,
@@ -470,16 +499,39 @@ export class HeadroomMcpMemoryProvider implements MemoryProvider {
     return this.probe();
   }
 
-  async dispose(): Promise<void> {
-    const client = this.client;
+  /**
+   * A closed `CraftMcpClient` reconnects (respawns its worker) on the next
+   * call, so a call that was already past `ready()` when `dispose()` ran must
+   * stop here rather than touch the client again.
+   */
+  private assertLive(): void {
+    if (this.disposed) throw new Error('memory provider disposed');
+  }
+
+  /**
+   * Retire the worker. Idempotent and terminal: every call returns the same
+   * promise, which settles only after the live client and any client an
+   * in-flight probe holds are closed and that probe has finished, so no
+   * replacement worker can appear after it resolves.
+   */
+  dispose(): Promise<void> {
+    this.disposal ??= this.retire();
+    return this.disposal;
+  }
+
+  private async retire(): Promise<void> {
+    this.disposed = true;
+    const clients = [this.client, this.pendingClient].filter((c): c is CraftMcpClient => c !== null);
     this.client = null;
+    this.pendingClient = null;
     this.capabilities = null;
-    if (!client) return;
-    try {
-      await client.close();
-    } catch (error) {
-      debug('[memory] headroom-mcp dispose failed:', error);
-    }
+    await Promise.all(
+      clients.map((client) =>
+        client.close().catch((error) => debug('[memory] headroom-mcp dispose failed:', error)),
+      ),
+    );
+    // The probe's own `finally` closes whatever it still holds; wait for it.
+    await this.probing?.catch(() => {});
   }
 }
 

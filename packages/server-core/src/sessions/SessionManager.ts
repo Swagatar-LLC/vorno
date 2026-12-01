@@ -9397,7 +9397,18 @@ export class SessionManager implements ISessionManager {
         // 2. Destroy the agent — the new agent's postInit() will refresh auth
         sessionLog.info(`[auth-retry] Destroying agent for session ${sessionId}`)
         this.recoverPendingSteers(managed)
+        // Tear the old agent down before dropping it: it owns a memory
+        // provider that may own a worker process (issue #195).
+        const abandoned = managed.agent
         managed.agent = null
+        if (abandoned) {
+          try {
+            if (abandoned.disposeForRestart) await abandoned.disposeForRestart()
+            else abandoned.dispose()
+          } catch (error) {
+            sessionLog.warn(`[auth-retry] Failed to dispose agent for ${sessionId}: ${error instanceof Error ? error.message : error}`)
+          }
+        }
 
         // 3. Retry the message
         const retryMessage = managed.lastSentMessage
