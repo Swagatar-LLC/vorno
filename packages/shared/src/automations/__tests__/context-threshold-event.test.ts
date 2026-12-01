@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from 'bun:test'
 import { APP_EVENTS } from '../types.ts'
-import { getMatchValue, matcherMatches, buildEnvFromPayload } from '../utils.ts'
+import { getMatchValue, matcherMatches, buildPromptEnv } from '../utils.ts'
 import type { ContextThresholdReachedPayload } from '../event-bus.ts'
 import type { AutomationMatcher } from '../types.ts'
 
@@ -42,7 +42,7 @@ describe('ContextThresholdReached automation event', () => {
   })
 
   it('exposes its scalar fields as CRAFT_* variables', () => {
-    const env = buildEnvFromPayload('ContextThresholdReached', payload('warn'))
+    const env = buildPromptEnv('ContextThresholdReached', payload('warn'))
     expect(env.CRAFT_LEVEL).toBe('warn')
     expect(env.CRAFT_USED_TOKENS).toBe('130000')
     expect(env.CRAFT_CONTEXT_WINDOW).toBe('200000')

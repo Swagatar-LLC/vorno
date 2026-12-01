@@ -24,7 +24,7 @@ import type {
   PendingSessionAction,
   SessionTargetSelector,
 } from '../types.ts';
-import { matcherMatches, buildEnvFromPayload, expandEnvVars } from '../utils.ts';
+import { matcherMatches, buildPromptEnv } from '../utils.ts';
 import { KNOWN_ACTION_TYPES } from '../schemas.ts';
 import { resolveJsonPathLiteString } from '../webhook-ingest/jsonpath-lite.ts';
 import { deriveAutomationName } from '../name-utils.ts';
@@ -75,13 +75,20 @@ function unknownActionTypes(actions: ReadonlyArray<{ type: string }>): string[] 
 }
 
 /**
- * Resolve embedded `$.jsonpath` tokens against the webhook body, then expand
- * `$ENV` variables. Order matters: JSONPath first so a resolved value can't be
- * mistaken for an env var.
+ * Resolve embedded `$.jsonpath` tokens against the webhook body and expand
+ * `${VAR}` / `$VAR` from the event environment in ONE pass. A resolved value
+ * (JSONPath result or env value, both possibly sender-controlled) is never
+ * scanned again, so a webhook body containing `$SECRET` or `${CRAFT_X}` stays
+ * literal. The env is the allowlisted prompt env (`buildPromptEnv`), never the
+ * whole process environment.
  */
-function expandActionString(value: string, env: Record<string, string>, body: unknown): string {
-  const withPaths = value.replace(/\$\.[A-Za-z0-9_.[\]"']+/g, (m) => resolveJsonPathLiteString(body, m));
-  return expandEnvVars(withPaths, env);
+const ACTION_TOKEN = /\$\.[A-Za-z0-9_.[\]"']+|\$\{([^}]+)\}|\$([A-Z_][A-Z0-9_]*)/gi;
+
+export function expandActionString(value: string, env: Record<string, string>, body: unknown): string {
+  return value.replace(ACTION_TOKEN, (match: string, braced: string | undefined, bare: string | undefined) => {
+    if (match.startsWith('$.')) return resolveJsonPathLiteString(body, match);
+    return env[(braced ?? bare)!] ?? '';
+  });
 }
 
 function expandSelector(
@@ -126,7 +133,7 @@ export class SessionActionHandler implements AutomationHandler {
 
     const record = payload as unknown as Record<string, unknown>;
     const body = record.body;
-    const env = buildEnvFromPayload(event, payload);
+    const env = buildPromptEnv(event, payload);
     const hookId = typeof record.hookId === 'string' ? record.hookId : undefined;
     const eventId = typeof record.eventId === 'string' ? record.eventId : undefined;
 

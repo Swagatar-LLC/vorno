@@ -23,6 +23,7 @@ import type {
 } from '@craft-agent/core/types'
 import type { PermissionMode } from '../agent/mode-types'
 import type { ThinkingLevel } from '../agent/thinking-levels'
+import type { BoundPr, PrMonitorState } from './pr-watch'
 import type { CustomEndpointConfig } from '../config/llm-connections'
 import type {
   AuthRequest as SharedAuthRequest,
@@ -87,6 +88,12 @@ export interface Session {
    * start with fastMode=false. Capability-gated by `ModelDefinition.supportsFastMode`.
    */
   fastMode?: boolean
+  /** Coding mode: lean coding prompt + session-tool profile (fixed once the session has messages) */
+  codingMode?: boolean
+  /** Coding mode: PRs pinned to this session (chat-header PR carousel; see pr_bind / pr_unbind) */
+  boundPrs?: BoundPr[]
+  /** Coding mode: per-PR monitor state (auto-fix), keyed by PR id */
+  prMonitors?: Record<string, PrMonitorState>
   lastMessageRole?: 'user' | 'assistant' | 'plan' | 'tool' | 'error'
   lastFinalMessageId?: string
   isAsyncOperationOngoing?: boolean
@@ -119,6 +126,11 @@ export interface Session {
   projectId?: string
   /** Parent session id — when set, this session is a subtask of the parent (undefined = top-level task) */
   parentSessionId?: string
+  /**
+   * Id of the session this one was branched from (undefined = not a branch). Computed on read
+   * from the persisted `branchFromSessionPath`; the session list nests a branch under its source.
+   */
+  branchFromSessionId?: string
   /** Kanban board column id ('todo' | 'in-progress' | 'done'); independent of sessionStatus */
   kanbanColumn?: string
   /** Tasks Conductor: slug of the task spec this session belongs to. */
@@ -161,6 +173,8 @@ export interface CreateSessionOptions {
   hidden?: boolean
   /** Nobody answers prompts in this session (CLI runs): features that would add a prompt skip it. */
   unattended?: boolean
+  /** Start in coding mode (lean coding prompt + session-tool profile). Falls back to the workspace default. */
+  codingMode?: boolean
   sessionStatus?: SessionStatus
   labels?: string[]
   isFlagged?: boolean
@@ -174,6 +188,12 @@ export interface CreateSessionOptions {
   branchFromSessionId?: string
   /** Bind the new session to a workspace project (inherits project's workingDirectory). */
   projectId?: string
+  /**
+   * The child keeps its own project when its parent moves (the session's `projectOverride`).
+   * Only for a child chosen to be in another project than its parent, e.g. a `spawn_session`
+   * that names one; a child without it follows its parent's project.
+   */
+  projectOverride?: boolean
   /** Mark the new session as a subtask of this parent session (undefined = top-level task). */
   parentSessionId?: string
   /** Tasks Conductor: slug of the task spec this session belongs to (orchestrator + child nodes). */
@@ -203,6 +223,36 @@ export interface RemoteSessionTransferPayload {
 
 export interface ImportRemoteSessionTransferResult {
   sessionId: string
+}
+
+// ---------------------------------------------------------------------------
+// Background tasks — wire contract for sessions:getBackgroundTaskOutput / stopBackgroundTask.
+// ---------------------------------------------------------------------------
+
+export interface BackgroundTaskStep {
+  /** Tool name as the agent called it (`Bash`, `Read`, `mcp__linear__list_issues`) */
+  tool: string
+  /** What the call worked on: a file name, command, pattern, URL or description */
+  label?: string
+}
+
+/** A background task's output, digested for the task chip's card (see server-core background-task-output.ts). */
+export type BackgroundTaskOutput =
+  | { kind: 'text'; text: string; truncated: boolean }
+  | {
+      kind: 'agent'
+      /** The agent's latest message: its progress note while it runs, its answer once done */
+      message: string | null
+      /** Its most recent tool calls, oldest first */
+      steps: BackgroundTaskStep[]
+      truncated: boolean
+    }
+
+export interface StopBackgroundTaskResult {
+  /** True when the stop request reached a live task; the stopped status arrives as a task_completed event */
+  success: boolean
+  /** Why nothing was stopped (e.g. the task ended with the turn that ran it) */
+  error?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +458,8 @@ export interface PermissionModeState {
 // turnId: Correlation ID from the API's message.id, groups all events in an assistant turn
 export type SessionEvent =
   | { type: 'text_discard'; sessionId: string; turnId: string }
+  // Remove these turns' assistant text and these tool calls (a reply the backend took back)
+  | { type: 'messages_retracted'; sessionId: string; turnIds: string[]; toolUseIds: string[] }
   | { type: 'retry'; sessionId: string; phase: 'backoff'; message: string }
   | { type: 'retry'; sessionId: string; phase: 'active' | 'end' }
   | { type: 'text_delta'; sessionId: string; delta: string; turnId?: string }
@@ -417,7 +469,8 @@ export type SessionEvent =
   // renderer so the session view can show what was compressed and offer the
   // original. Optional and absent on every uncompressed path — a client that
   // does not know these fields is unaffected.
-  | { type: 'tool_result'; sessionId: string; toolUseId: string; toolName: string; result: string; turnId?: string; parentToolUseId?: string; isError?: boolean; timestamp?: number; headroomHandle?: string; headroomOriginalBytes?: number; headroomCompressedBytes?: number }
+  // toolInput: replaces the input sent with tool_start (a browser_tool password fill is redacted once its result is known)
+  | { type: 'tool_result'; sessionId: string; toolUseId: string; toolName: string; result: string; turnId?: string; parentToolUseId?: string; isError?: boolean; timestamp?: number; toolInput?: Record<string, unknown>; headroomHandle?: string; headroomOriginalBytes?: number; headroomCompressedBytes?: number }
   | { type: 'error'; sessionId: string; error: string; timestamp?: number }
   | { type: 'typed_error'; sessionId: string; error: TypedError; timestamp?: number }
   | { type: 'complete'; sessionId: string; tokenUsage?: Session['tokenUsage']; hasUnread?: boolean; backgroundTasksAlive?: boolean }
@@ -429,20 +482,27 @@ export type SessionEvent =
   | { type: 'async_operation'; sessionId: string; isOngoing: boolean }
   | { type: 'working_directory_changed'; sessionId: string; workingDirectory: string }
   | { type: 'permission_request'; sessionId: string; request: PermissionRequest }
+  // A permission prompt was answered (from any window, the WebUI or a chat binding): drop it everywhere.
+  | { type: 'permission_resolved'; sessionId: string; requestId: string; allowed: boolean }
   | { type: 'credential_request'; sessionId: string; request: CredentialRequest }
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: PermissionModeState['changedBy'] }
   | { type: 'plan_submitted'; sessionId: string; message: Message }
   | { type: 'sources_changed'; sessionId: string; enabledSourceSlugs: string[] }
+  | { type: 'coding_mode_changed'; sessionId: string; codingMode: boolean }
   | { type: 'labels_changed'; sessionId: string; labels: string[] }
   | { type: 'project_id_changed'; sessionId: string; projectId: string | null }
   | { type: 'connection_changed'; sessionId: string; connectionSlug: string; supportsBranching?: boolean }
   | { type: 'task_backgrounded'; sessionId: string; toolUseId: string; taskId: string; intent?: string; turnId?: string; kind?: 'workflow' | 'task'; workflowId?: string }
   | { type: 'shell_backgrounded'; sessionId: string; toolUseId: string; shellId: string; intent?: string; command?: string; turnId?: string }
   | { type: 'task_progress'; sessionId: string; toolUseId: string; elapsedSeconds: number; turnId?: string }
+  | { type: 'task_activity'; sessionId: string; taskId: string; toolUseId?: string; summary?: string; lastToolName?: string; toolUses?: number; turnId?: string }
   | { type: 'task_completed'; sessionId: string; taskId: string; status: 'completed' | 'failed' | 'stopped'; outputFile?: string; summary?: string; turnId?: string; toolUseId?: string; launchedHere?: boolean }
   | { type: 'workflow_agent_completed'; sessionId: string; workflowId: string; agentId: string; turnId?: string }
   | { type: 'shell_killed'; sessionId: string; shellId: string }
-  | { type: 'user_message'; sessionId: string; message: Message; status: 'accepted' | 'queued' | 'processing'; optimisticMessageId?: string }
+  // freshTurn (fork, v0.16.2 merge, A1 D4): true only on the user_message that starts a new turn
+  // (not a steer, not a queued message). Additive and optional: older peers ignore it. REST-routed
+  // chats end the previous turn's stream when another message arrives with this flag set.
+  | { type: 'user_message'; sessionId: string; message: Message; status: 'accepted' | 'queued' | 'processing'; optimisticMessageId?: string; freshTurn?: boolean }
   | { type: 'session_flagged'; sessionId: string }
   | { type: 'session_unflagged'; sessionId: string }
   | { type: 'session_archived'; sessionId: string }
@@ -479,6 +539,12 @@ export interface SendMessageOptions {
   // deliberately lives OUTSIDE this shape, in SessionManager's internal
   // options, because it carries closures that must never be persisted,
   // serialized, or re-run by a retry.
+  /**
+   * Thinking level for this turn only (and its automatic retries); the session's own level is
+   * unchanged and no adaptive-thinking check runs. Used by app-driven turns with a known shape,
+   * e.g. the tasks:generate authoring turn.
+   */
+  thinkingLevel?: ThinkingLevel
 }
 
 // ---------------------------------------------------------------------------
@@ -498,10 +564,21 @@ export type SessionCommand =
   | { type: 'setPermissionMode'; mode: PermissionMode }
   | { type: 'setThinkingLevel'; level: ThinkingLevel }
   | { type: 'setFastMode'; enabled: boolean }
+  | { type: 'setCodingMode'; enabled: boolean }
+  /** Coding mode is fixed once a session has messages: continue in a new session with it switched. Returns `{ sessionId }`. */
+  | { type: 'continueInNewSession'; codingMode: boolean }
   | { type: 'updateWorkingDirectory'; dir: string }
   | { type: 'setSources'; sourceSlugs: string[] }
   | { type: 'setLabels'; labels: string[] }
-  | { type: 'setProjectId'; projectId: string | null }
+  /**
+   * Move the session and `additionalSessionIds` (same workspace, at most
+   * MAX_PROJECT_MOVE_SESSIONS in all) to a project, `null` = no project; the chats nested under
+   * them follow unless one keeps its own project. Returns a `ProjectMoveResult`; an older server
+   * returns nothing and moves only the session itself.
+   */
+  | { type: 'setProjectId'; projectId: string | null; additionalSessionIds?: string[] }
+  /** Put chats back as a `ProjectMoveResult` found them (Undo): exactly these, nothing follows. Returns a `ProjectMoveResult`. */
+  | { type: 'restoreProjectIds'; sessions: SessionProjectState[] }
   | { type: 'setKanbanColumn'; column: string | null }
   | { type: 'showInFinder' }
   | { type: 'copyPath' }
@@ -509,7 +586,7 @@ export type SessionCommand =
   | { type: 'updateShare' }
   | { type: 'revokeShare' }
   | { type: 'refreshTitle' }
-  | { type: 'setConnection'; connectionSlug: string }
+  | { type: 'setConnection'; connectionSlug: string; switchAccount?: boolean }
   | { type: 'setPendingPlanExecution'; planPath: string; draftInputSnapshot?: string }
   | { type: 'markCompactionComplete' }
   | { type: 'markPendingPlanExecutionDispatched' }
@@ -517,6 +594,28 @@ export type SessionCommand =
   | { type: 'addAnnotation'; messageId: string; annotation: AnnotationV1 }
   | { type: 'removeAnnotation'; messageId: string; annotationId: string }
   | { type: 'updateAnnotation'; messageId: string; annotationId: string; patch: Partial<AnnotationV1> }
+
+/** Most chats one `setProjectId` or `restoreProjectIds` command names; clients split a bigger selection. */
+export const MAX_PROJECT_MOVE_SESSIONS = 500
+
+/** A chat's project binding: `projectOverride` = it keeps that project when its parent moves. */
+export interface SessionProjectState {
+  id: string
+  projectId: string | null
+  projectOverride: boolean
+}
+
+/** A chat a project move changed, with its binding before the move (what Undo restores). */
+export interface ProjectMoveEntry {
+  id: string
+  previousProjectId: string | null
+  previousOverride: boolean
+}
+
+/** What `setProjectId` and `restoreProjectIds` changed: only chats whose binding differs afterwards. */
+export interface ProjectMoveResult {
+  moved: ProjectMoveEntry[]
+}
 
 export interface NewChatActionParams {
   input?: string
@@ -816,6 +915,8 @@ export interface WorkspaceSettings {
   thinkingLevel?: ThinkingLevel
   /** Workspace-level default for Anthropic fast mode. Per-session value overrides. */
   fastMode?: boolean
+  /** Start new sessions in coding mode */
+  codingMode?: boolean
   workingDirectory?: string
   localMcpEnabled?: boolean
   defaultLlmConnection?: string
@@ -893,6 +994,8 @@ export interface WorkspaceSettings {
    * filesystem rather than on any stored config.
    */
   memoryView?: MemoryConfigViewDto
+  /** Chat starter prompts shown on an empty session (upstream v0.16.x). */
+  chatStarters?: Array<{ label: string; prompt: string }>
 }
 
 /** Read-side Headroom view for one workspace (PLAN-040, SUV-0017). */
@@ -969,6 +1072,15 @@ export interface TestAutomationResult {
   actions: TestAutomationActionResult[]
 }
 
+export type { AutomationLoadIssue } from '../automations/types'
+
+/**
+ * `automations:get` returns the raw automations.json with this key added: the
+ * automations that will not run, and why — computed with the same lenient load
+ * the runtime uses, so the screen and the runtime agree. Older clients ignore it.
+ */
+export const AUTOMATIONS_LOAD_ISSUES_KEY = '_loadIssues'
+
 // ---------------------------------------------------------------------------
 // Window types
 // ---------------------------------------------------------------------------
@@ -1017,6 +1129,21 @@ export interface BrowserInstanceInfo {
    * commands target the window itself.
    */
   activePopupId?: string | null
+}
+
+/**
+ * Verdict of a security-challenge check on a browser page (Cloudflare interstitial,
+ * captcha challenge, …). Classified in apps/electron/src/main/security-challenge.ts.
+ */
+export interface BrowserSecurityChallenge {
+  /** A blocking challenge from a known provider: the user has to solve it. */
+  detected: boolean
+  /** Provider behind the evidence ('cloudflare', 'google', 'hcaptcha', …), or 'none'. */
+  provider: string
+  /** Evidence seen, including context that never decides a verdict. */
+  signals: string[]
+  /** Evidence too weak for a hand-off, e.g. a visible Turnstile widget: worth a note only. */
+  suspected?: boolean
 }
 
 export interface DeepLinkNavigation {

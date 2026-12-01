@@ -43,7 +43,7 @@ import type { StoredSession, SessionHeader } from './types.js'
 import { getSessionFilePath, ensureSessionsDir, ensureSessionDir } from './storage.js'
 import { sanitizeSessionId } from './validation.js'
 import { toPortablePath } from '../utils/paths.js'
-import { createSessionHeader, makeSessionPathPortable, readSessionHeader } from './jsonl.js'
+import { createSessionHeader, makeSessionPathPortable, readSessionHeader, rewriteSessionHeader } from './jsonl.js'
 import { debug } from '../utils/debug.js'
 
 interface PendingWrite {
@@ -463,9 +463,11 @@ export interface SessionWriteHandle {
  * Prevents main thread blocking by using async writes and coalescing
  * rapid successive persist calls into a single write.
  *
- * IMPORTANT: Writes are serialized per-session to prevent race conditions
- * when rapid successive flushes (e.g., clearSessionForRecovery + onSdkSessionIdUpdate)
- * would otherwise write to the same .tmp file concurrently.
+ * IMPORTANT: Writes are serialized per-session (`writeChains`): debounced writes, flushes and
+ * header patches each start after the session's previous write settles, so two never write the
+ * same file at once (e.g. a timer write and a flush, or clearSessionForRecovery +
+ * onSdkSessionIdUpdate flushing in quick succession), and a header patch never lands under a
+ * newer full write.
  */
 class SessionPersistenceQueue {
   /**
@@ -661,6 +663,13 @@ class SessionPersistenceQueue {
    * write.
    */
   private failedSnapshots = new Map<SessionWriteKey, { data: StoredSession; generation: number; error: string }>()
+  /**
+   * Header patches currently running, by key (upstream `patchHeader`, rebuilt for the v0.16.2
+   * merge). `cancelForDeletion` flags the entry so a patch that read the header before the delete
+   * cannot rename its temp file over the deleted session and recreate it. Present only while a
+   * patch runs on the key's tail, so it never outlives the operation.
+   */
+  private activeHeaderPatches = new Map<SessionWriteKey, { deleted: boolean }>()
   private debounceMs: number
 
   constructor(debounceMs = 500, commitHooks?: SessionCommitHooks) {
@@ -1340,6 +1349,71 @@ class SessionPersistenceQueue {
   }
 
   /**
+   * Change header fields of a session whose messages aren't loaded, without reading its transcript
+   * (`rewriteSessionHeader`). Upstream v0.16.2 API, rebuilt on this queue's keyed tail: it runs in
+   * turn with the session's other writes, so writes already queued for the session go to disk
+   * first, then the patch, read from `getPatch` at that moment so it carries the latest values. A
+   * failure is logged, not thrown: the in-memory session stays right and its next full write
+   * repairs the file.
+   *
+   * Echo suppression and the committed baseline follow `write`: the new header's signature is
+   * published in `inFlightSignature` before the rename and withdrawn on every exit, and
+   * `committedMetadata` is promoted only after the rename succeeded.
+   *
+   * Cancellation: a `cancelForDeletion` landing while the patch runs aborts it before the rename,
+   * so a deleted session is never recreated. A deletion before the patch starts leaves no file,
+   * and `rewriteSessionHeader` then does nothing.
+   */
+  async patchHeader(
+    workspaceRootPath: string,
+    sessionId: string,
+    getPatch: () => Partial<Record<keyof SessionHeader, unknown>>,
+  ): Promise<void> {
+    const key = sessionWriteKey(workspaceRootPath, sessionId)
+    this.clearQueuedTimers(key)
+    const previous = this.tails.get(key) ?? Promise.resolve()
+    const run = async (): Promise<void> => {
+      // Queued snapshots first, so the patch lands on top of them rather than under them.
+      await this.drainQueued(key)
+      const state = { deleted: false }
+      this.activeHeaderPatches.set(key, state)
+      const filePath = getSessionFilePath(workspaceRootPath, sessionId)
+      try {
+        let written: SessionHeader | undefined
+        const patched = await rewriteSessionHeader(filePath, getPatch(), (header) => {
+          if (state.deleted) throw new Error('session deleted during header patch')
+          written = header
+          this.inFlightSignature.set(key, getHeaderMetadataSignature(header))
+        })
+        if (patched && written) {
+          this.committedMetadata.set(key, getHeaderMetadataFields(written))
+          debug(`[PersistenceQueue] Patched header of session ${sessionId}`)
+        } else {
+          debug(`[PersistenceQueue] No readable header to patch for session ${sessionId}`)
+        }
+      } catch (error) {
+        if (state.deleted) {
+          debug(`[PersistenceQueue] Header patch for ${sessionId} abandoned: session deleted`)
+        } else {
+          console.error(`[PersistenceQueue] Failed to patch header of session ${sessionId}:`, error)
+        }
+      } finally {
+        this.inFlightSignature.delete(key)
+        if (this.activeHeaderPatches.get(key) === state) this.activeHeaderPatches.delete(key)
+      }
+    }
+    const next = previous.then(run, run)
+    this.tails.set(key, next)
+    void next.finally(() => {
+      if (this.tails.get(key) === next) {
+        this.tails.delete(key)
+        this.retireIfQuiescent(key)
+      }
+    })
+    await next
+  }
+
+  /**
    * Immediately flush a specific session, on its serialised tail (I1):
    * whatever is already running for it finishes first and this follows it,
    * never alongside.
@@ -1378,6 +1452,9 @@ class SessionPersistenceQueue {
    * that baseline to describe.
    */
   cancelForDeletion(key: SessionWriteKey): void {
+    // An in-flight header patch must not rename over the file being deleted.
+    const patch = this.activeHeaderPatches.get(key)
+    if (patch) patch.deleted = true
     this.stopPendingWrites(key, 'delete')
     // Safe here and only here: the session is gone, so no later write can need
     // this baseline to detect an external edit.

@@ -663,7 +663,8 @@ export interface PermissionManagerLike {
  */
 export interface PrerequisiteManagerLike {
   checkPrerequisites(toolName: string): PrerequisiteCheckResult;
-  trackBashSkillRead(input: Record<string, unknown>): boolean;
+  /** Bash's check: files the command prints (cat, head, sed -n …) count as read. */
+  checkBashPrerequisites(command: string): PrerequisiteCheckResult;
 }
 
 /** Built-in MCP servers that are always available (not user sources) */
@@ -780,14 +781,13 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // 3. PREREQUISITE CHECK (guide.md before source tools)
   // ============================================================
   if (prerequisiteManager) {
-    // Allow Bash through if it's reading a pending skill file (clears the prerequisite)
-    if (toolName === 'Bash' && prerequisiteManager.trackBashSkillRead(input)) {
-      // Prerequisite cleared — fall through to remaining pipeline steps
-    } else {
-      const prereqResult = prerequisiteManager.checkPrerequisites(toolName);
-      if (!prereqResult.allowed) {
-        return { type: 'block', reason: prereqResult.blockReason!, source: 'prerequisite' };
-      }
+    // A shell read of a guide or skill file (cat, head, sed -n) counts like the Read tool.
+    // Pi's `bash` tool arrives here as "Bash" too (PI_TOOL_NAME_MAP).
+    const prereqResult = toolName === 'Bash'
+      ? prerequisiteManager.checkBashPrerequisites(typeof input.command === 'string' ? input.command : '')
+      : prerequisiteManager.checkPrerequisites(toolName);
+    if (!prereqResult.allowed) {
+      return { type: 'block', reason: prereqResult.blockReason!, source: 'prerequisite' };
     }
   }
 
@@ -1063,6 +1063,12 @@ export function shouldPromptInAskMode(
       command: filePath,
       remember: rememberKey ? { kind: 'command', key: rememberKey } : undefined,
     };
+  }
+
+  // --- Monitor: runs its `command` in a shell as Bash does (a WebSocket watch only reads) ---
+  if (toolName === 'Monitor') {
+    if (input.command === undefined) return null;
+    return shouldPromptInAskMode('Bash', { command: input.command }, permissionManager, permissionsContext, plansFolderPath, onDebug);
   }
 
   // --- Bash commands ---

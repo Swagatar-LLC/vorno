@@ -237,6 +237,8 @@ export interface TransportConnectionState {
   nextRetryInMs?: number
   lastError?: TransportConnectionError
   lastClose?: TransportCloseInfo
+  /** Largest message the connected server accepts (from handshake_ack); absent for older servers */
+  maxMessageBytes?: number
   updatedAt: number
 }
 
@@ -271,6 +273,7 @@ import type {
   SessionCommand,
   ShareResult,
   RefreshTitleResult,
+  ProjectMoveResult,
   FileSearchResult,
   SessionSearchResult,
   LlmConnectionSetup,
@@ -293,6 +296,8 @@ import type {
   DirectoryListingResult,
   RemoteSessionTransferPayload,
   ImportRemoteSessionTransferResult,
+  BackgroundTaskOutput,
+  StopBackgroundTaskResult,
 } from '@craft-agent/shared/protocol'
 
 // =============================================================================
@@ -466,6 +471,8 @@ export interface WebhookUpsertRequest {
 }
 
 export type WebhookRevokeAction = 'rotate' | 'clear'
+/** Native window material the renderer may paint translucently over (see ThemeContext data-vibrancy). */
+export type WindowVibrancy = 'under-window' | 'mica'
 
 export interface ElectronAPI {
   // Session management
@@ -473,12 +480,16 @@ export interface ElectronAPI {
   getUnreadSummary(): Promise<UnreadSummary>
   markAllSessionsRead(workspaceId: string): Promise<void>
   getSessionMessages(sessionId: string): Promise<Session | null>
+  /** One session without its messages (servers before `sessions:getMetadata` reject it). */
+  getSessionMetadata(sessionId: string): Promise<Session | null>
   createSession(workspaceId: string, options?: CreateSessionOptions): Promise<Session>
   deleteSession(sessionId: string): Promise<void>
   sendMessage(sessionId: string, message: string, attachments?: FileAttachment[], storedAttachments?: StoredAttachmentType[], options?: SendMessageOptions): Promise<void>
   cancelProcessing(sessionId: string, silent?: boolean): Promise<void>
-  killShell(sessionId: string, shellId: string): Promise<{ success: boolean; error?: string }>
-  getTaskOutput(taskId: string): Promise<string | null>
+  /** A background task's output so far (shell tail, or an agent's latest message + steps); null when there is none */
+  getBackgroundTaskOutput(sessionId: string, taskId: string, kind?: 'agent' | 'shell' | 'workflow'): Promise<BackgroundTaskOutput | null>
+  /** Stop one background task (shell, agent or workflow); the stopped status arrives as a task_completed event */
+  stopBackgroundTask(sessionId: string, taskId: string): Promise<StopBackgroundTaskResult>
 
   // Tasks (Conductor)
   validateTask(workspaceId: string, yaml: string): Promise<TaskValidationResultDto>
@@ -499,7 +510,10 @@ export interface ElectronAPI {
 
   // Consolidated session command handler
   sessionCommand(sessionId: string, command: Extract<SessionCommand, { type: 'markPendingPlanExecutionDispatched' }>): Promise<boolean>
-  sessionCommand(sessionId: string, command: Exclude<SessionCommand, { type: 'markPendingPlanExecutionDispatched' }>): Promise<void | ShareResult | RefreshTitleResult | { count: number } | AnnotationMutationResult>
+  sessionCommand(sessionId: string, command: Extract<SessionCommand, { type: 'continueInNewSession' }>): Promise<{ sessionId: string }>
+  /** `undefined` from a server older than project families (it moved only `sessionId`). */
+  sessionCommand(sessionId: string, command: Extract<SessionCommand, { type: 'setProjectId' | 'restoreProjectIds' }>): Promise<ProjectMoveResult | undefined>
+  sessionCommand(sessionId: string, command: Exclude<SessionCommand, { type: 'markPendingPlanExecutionDispatched' | 'continueInNewSession' | 'setProjectId' | 'restoreProjectIds' }>): Promise<void | ShareResult | RefreshTitleResult | { count: number } | AnnotationMutationResult>
 
   // Server info (REMOTE_ELIGIBLE — returns data from whichever server owns the workspace)
   getServerHomeDir(): Promise<string>
@@ -512,6 +526,12 @@ export interface ElectronAPI {
   // App lifecycle
   relaunchApp(): Promise<void>
   removeWorkspace(workspaceId: string): Promise<boolean>
+  /** Default zoom for app windows in percent (Electron only; Appearance settings). */
+  getDefaultZoomLevel?(): Promise<number>
+  /** Saves and applies the default zoom; resolves to the stored (snapped) level. */
+  setDefaultZoomLevel?(level: number): Promise<number>
+  /** Crafty, the system-wide helper (Electron on macOS only; see `shared/crafty.ts`). */
+  crafty?: import('./crafty').CraftyApi
   invokeOnServer(url: string, token: string, channel: string, ...args: any[]): Promise<any>
 
   // Remote session transfer (main-process orchestrated, supports chunked upload)
@@ -634,6 +654,9 @@ export interface ElectronAPI {
 
   // System warnings (startup checks)
   getSystemWarnings(): Promise<{ vcredistMissing: boolean; downloadUrl?: string }>
+
+  /** Native material behind this window (macOS vibrancy, Windows 11 22H2+ Mica); null when the window is opaque. */
+  getWindowVibrancy(): WindowVibrancy | null
 
   // Shell operations
   openUrl(url: string): Promise<void>
@@ -787,8 +810,10 @@ export interface ElectronAPI {
   getDefaultPermissionsConfig(): Promise<{ config: import('@craft-agent/shared/agent').PermissionsConfigFile | null; path: string }>
   getMcpTools(workspaceId: string, sourceSlug: string): Promise<McpToolsResult>
 
-  // OAuth (server-owned credentials, client-orchestrated flow)
-  performOAuth(args: { sourceSlug: string; sessionId?: string; authRequestId?: string }): Promise<{ success: boolean; error?: string; email?: string }>
+  // OAuth (server-owned credentials, client-orchestrated flow). One flow per workspace + source:
+  // a call while another session's sign-in for the source is live waits for that one instead.
+  // `restart` replaces the live sign-in (its browser window was closed or lost).
+  performOAuth(args: { sourceSlug: string; sessionId?: string; authRequestId?: string; restart?: boolean }): Promise<{ success: boolean; error?: string; email?: string }>
   oauthRevoke(sourceSlug: string): Promise<{ success: boolean }>
 
   // Session content search (full-text search via ripgrep)
@@ -947,8 +972,8 @@ export interface ElectronAPI {
   onNotificationNavigate(callback: (data: { workspaceId: string; sessionId: string }) => void): () => void
 
   // Theme preferences sync across windows
-  broadcastThemePreferences(preferences: { mode: string; colorTheme: string; font: string }): Promise<void>
-  onThemePreferencesChange(callback: (preferences: { mode: string; colorTheme: string; font: string }) => void): () => void
+  broadcastThemePreferences(preferences: { mode: string; colorTheme: string; font: string; motion?: string }): Promise<void>
+  onThemePreferencesChange(callback: (preferences: { mode: string; colorTheme: string; font: string; motion?: string }) => void): () => void
 
   // Workspace theme sync across windows
   broadcastWorkspaceThemeChange(workspaceId: string, themeId: string | null): Promise<void>
@@ -956,6 +981,26 @@ export interface ElectronAPI {
 
   // Git operations
   getGitBranch(dirPath: string): Promise<string | null>
+  /** Coding mode worktree picker: local repos (workspace folder + these recent folders) and `gh repo list` */
+  listCodingRepos(workspaceId: string, recentDirs: string[], options?: { refreshGitHub?: boolean }): Promise<import('@craft-agent/shared/protocol').RepoListing>
+  /** Creates a new session's worktree (cloning a GitHub-only repo first); rejects with git's reason */
+  createCodingWorktree(workspaceId: string, request: import('@craft-agent/shared/protocol').CreateWorktreeRequest, recentDirs: string[]): Promise<import('@craft-agent/shared/protocol').CreateWorktreeResult>
+
+  // PR watcher (Coding mode): subscribe per session, then receive pushes; see protocol/pr-watch.ts
+  prWatchSubscribe(sessionId: string): Promise<{ subscriptionId: string | null; state: import('@craft-agent/shared/protocol').PrWatchSessionState }>
+  prWatchUnsubscribe(subscriptionId: string): Promise<void>
+  prWatchRefresh(sessionId: string): Promise<void>
+  /** Card details for one carousel entry (by its stable PR id) */
+  prWatchGetDetails(sessionId: string, prId: string): Promise<import('@craft-agent/shared/protocol').PrDetails | null>
+  /** Pin a PR to the session by URL or number (verifies before persisting) */
+  prWatchBind(sessionId: string, ref: string): Promise<import('@craft-agent/session-tools-core').PrBindToolResult>
+  /** Remove a pinned PR from the session */
+  prWatchUnbind(sessionId: string, ref: string): Promise<import('@craft-agent/session-tools-core').PrUnbindToolResult>
+  /** Enable/disable GitHub auto-merge for one of the session's PRs */
+  prWatchSetAutoMerge(sessionId: string, ref: string, enabled: boolean, method?: import('@craft-agent/shared/protocol').PrMergeMethod): Promise<import('@craft-agent/session-tools-core').PrAutoMergeToolResult>
+  /** Turn auto-fix (the card's Fix toggle) on/off for one of the session's PRs, by its entry id */
+  prWatchSetAutoFix(sessionId: string, prId: string, enabled: boolean): Promise<import('@craft-agent/shared/protocol').PrAutoFixResult>
+  onPrWatchChanged(callback: (sessionId: string, state: import('@craft-agent/shared/protocol').PrWatchSessionState) => void): () => void
 
   // Git Bash (Windows)
   checkGitBash(): Promise<GitBashStatus>
@@ -1006,6 +1051,12 @@ export interface ElectronAPI {
   setDefaultLlmConnection(slug: string): Promise<{ success: boolean; error?: string }>
   getDefaultThinkingLevel(): Promise<ThinkingLevel>
   setDefaultThinkingLevel(level: ThinkingLevel): Promise<{ success: boolean; error?: string }>
+  /** Claude auto-compact window in tokens; null = the SDK default (the model's full window) */
+  getAutoCompactWindow(): Promise<number | null>
+  setAutoCompactWindow(tokens: number | null): Promise<void>
+  /** Model for Claude subagents whose call names none; null = the session's model */
+  getSubagentModel(): Promise<'haiku' | 'sonnet' | null>
+  setSubagentModel(model: 'haiku' | 'sonnet' | null): Promise<void>
   setWorkspaceDefaultLlmConnection(workspaceId: string, slug: string | null): Promise<{ success: boolean; error?: string }>
 
   // Projects (workspace-scoped)
@@ -1053,6 +1104,7 @@ export interface ElectronAPI {
   publishPage(workspaceId: string, pageSlug: string, options: { includeData: boolean; password?: string; viewOnlyAcknowledged?: boolean }): Promise<import('@craft-agent/shared/pages/types').PageConfig>
   setPagePublicationPassword(workspaceId: string, pageSlug: string, password: string | null): Promise<import('@craft-agent/shared/pages/types').PageConfig>
   unpublishPage(workspaceId: string, pageSlug: string, options?: { forgetLocal?: boolean }): Promise<{ config: import('@craft-agent/shared/pages/types').PageConfig; warning?: 'remote-copy-may-remain' | 'remote-cleanup-pending' | 'remote-cleanup-credential-missing' }>
+  publishPageAsClaudeArtifact(workspaceId: string, pageSlug: string): Promise<import('@craft-agent/shared/pages/types').PageConfig>
   /** Read a page's cached poster as a data URL — only returns when fresh (digest matches current content). */
   getPageThumbnail(workspaceId: string, pageSlug: string): Promise<{ dataUrl: string; digest: string } | null>
   /** Request a (re)capture of a page's poster (no-op on hosts without a capturer). */
@@ -1072,7 +1124,7 @@ export interface ElectronAPI {
   // fork(PLAN-030): `config-diagnostic` records report a rule that can never
   // fire (carrying `reason`/`detail`/`event`), as opposed to one that fired and
   // failed. Rendered as `blocked`; see `renderer/lib/automation-history.ts`.
-  getAutomationHistory(workspaceId: string, automationId: string, limit?: number): Promise<Array<{ id: string; ts: number; ok: boolean; kind?: 'outcome' | 'missed' | 'config-diagnostic'; reason?: string; detail?: string; event?: string; errorCount?: number; expectedTs?: number; sessionId?: string; prompt?: string; error?: string; skipped?: string; sessionAction?: { type?: string; outcome?: string; event?: string; depth?: number; reason?: string; detail?: string; sessionId?: string }; webhook?: { method: string; url: string; statusCode: number; durationMs: number; attempts?: number; error?: string; responseBody?: string } }>>
+  getAutomationHistory(workspaceId: string, automationId: string, limit?: number): Promise<Array<{ id: string; ts: number; ok: boolean; kind?: 'outcome' | 'missed' | 'config-diagnostic'; reason?: string; detail?: string; event?: string; errorCount?: number; expectedTs?: number; sessionId?: string; prompt?: string; error?: string; skipped?: string; sessionAction?: { type?: string; outcome?: string; event?: string; depth?: number; reason?: string; detail?: string; sessionId?: string }; webhook?: { method: string; url: string; statusCode: number; durationMs: number; attempts?: number; error?: string; responseBody?: string }; script?: { script: string; exitCode: number | null; durationMs: number; page?: string; timedOut?: boolean; blocked?: boolean; skipped?: boolean; error?: string } }>>
   getAutomationLastExecuted(workspaceId: string): Promise<Record<string, number>>
   replayAutomation(workspaceId: string, automationId: string, eventName: string): Promise<{ results: Array<{ type: string; url: string; statusCode: number; success: boolean; error?: string; duration: number }> }>
 

@@ -14,6 +14,9 @@
  * - PlatformProvider/usePlatform: Inject platform-specific actions
  */
 
+// Motion presets (tokens.css mirror) + Motion setting provider
+export * from './motion'
+
 // Context
 export {
   PlatformProvider,
@@ -86,6 +89,14 @@ export {
   type MarkdownImageBlockProps,
   type ImageCardStackProps,
   type ImageCardStackItem,
+  RunCommandProvider,
+  useRunCommand,
+  type RunCommandHandler,
+  shellCommandFromBlock,
+  consoleSnippetCommand,
+  describeFileLinkClick,
+  type FileLinkClick,
+  type FileOpenHandler,
 } from './components/markdown'
 
 // UI primitives
@@ -114,6 +125,7 @@ export {
   IslandContentView,
   IslandFollowUpContentView,
   useIslandNavigation,
+  AnimatedCollapsibleContent,
   type SpinnerProps,
   type LoadingIndicatorProps,
   type SimpleDropdownProps,

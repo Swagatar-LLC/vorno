@@ -107,6 +107,13 @@ describe('mid-stream queue runtime invariants', () => {
     managed.isProcessing = false
   })
 
+  it('queues instead of steering while the agent is not streaming the turn', () => {
+    // During the turn's setup or end a redirect would only abort the agent and mark the replay
+    // as interrupted.
+    expect(shouldAttemptMidStreamSteer('steer', true, { canSteerNow: () => false })).toBe(false)
+    expect(shouldAttemptMidStreamSteer('steer', true, { canSteerNow: () => true })).toBe(true)
+  })
+
   it('recovers distinct identical-text steers by identity without interrupting or duplicating', async () => {
     const managed = buildSession('recover')
     const payloads = ['a', 'b', 'c'].map(messageId => ({ message: 'same', messageId, optimisticMessageId: `optimistic-${messageId}` }))
@@ -149,16 +156,16 @@ describe('mid-stream queue runtime invariants', () => {
     expect(managed.messageQueue[0]).toMatchObject({ attachments, storedAttachments, options, messageId: managed.messages[0]!.id })
     expect(managed.messages[0]!.isQueued).toBe(true)
     expect(events.find(e => e.type === 'user_message').status).toBe('queued')
-    // Also prove the existing supported replay path receives the same objects.
+    // Also prove the existing supported replay path receives the same objects, once the turn ended.
     const replay = mock(async (..._args: unknown[]) => {})
-    ;(sm as any).sendMessage = replay
+    ;(sm as any).sendAdmittedMessage = replay
+    managed.isProcessing = false
     ;(sm as any).processNextQueuedMessage(managed.id)
     await new Promise<void>(resolve => setImmediate(resolve))
-    // Leading args only: the fork's `processNextQueuedMessage` passes extra
-    // trailing params upstream's does not (optimistic id, rpc context, page
-    // callback, and the claimed send admission that keeps a replay visible to a
-    // shutdown). The payload identity this test is about is the first six.
-    expect(replay.mock.calls[0]!.slice(0, 6)).toEqual([managed.id, 'inspect image', attachments, storedAttachments, options, managed.messages[0]!.id])
+    // Leading args are (admission, endAdmission): the fork's shutdown admission
+    // nested outside upstream's slot release. The payload identity this test is
+    // about is the six after them.
+    expect(replay.mock.calls[0]!.slice(2, 8)).toEqual([managed.id, 'inspect image', attachments, storedAttachments, options, managed.messages[0]!.id])
   })
 
   it('marks Accept & Compact ready only after a manual compaction success and preserves the fresh snapshot', async () => {
@@ -376,15 +383,11 @@ describe('mid-stream queue runtime invariants', () => {
     sm.setEventSink((_channel, _target, event) => events.push(event))
     ;(sm as unknown as { lastTimestamp: number }).lastTimestamp = priorFinalTimestamp
     ;(sm as unknown as { persistSession: () => void }).persistSession = () => {}
-    // The fake stands in for the real send, so it inherits the real send's
-    // obligation: `processNextQueuedMessage` claims the admission before it
-    // hands the message over, and whatever receives it settles that claim. A
-    // mock that ignores the last argument leaks one per replay — and the leak
-    // is invisible until a shutdown waits out its bound on it.
-    const sendMessage = mock(async (...args: unknown[]) => {
-      ;(args[9] as { settle(): void } | undefined)?.settle()
-    })
-    ;(sm as unknown as { sendMessage: typeof sendMessage }).sendMessage = sendMessage
+    // The fake stands in for the real send. The replay claims the shutdown
+    // admission itself (inside its slot) and settles it in its own `finally`,
+    // so the fake does not have to; the leak assertion below proves it.
+    const sendAdmittedMessage = mock(async (..._args: unknown[]) => {})
+    ;(sm as unknown as { sendAdmittedMessage: typeof sendAdmittedMessage }).sendAdmittedMessage = sendAdmittedMessage
 
     ;(sm as unknown as { processNextQueuedMessage: (id: string) => void })
       .processNextQueuedMessage(sessionId)
@@ -407,8 +410,10 @@ describe('mid-stream queue runtime invariants', () => {
     expect(processingEvent?.message.isQueued).toBe(false)
     expect(processingEvent?.message.timestamp).toBe(replayed?.timestamp)
     expect(processingEvent?.optimisticMessageId).toBe('optimistic-user')
-    expect(sendMessage).toHaveBeenCalledTimes(1)
-    // And nothing is left outstanding once the replay has been handed over.
+    expect(sendAdmittedMessage).toHaveBeenCalledTimes(1)
+    // And nothing is left outstanding once the replay has been handed over: the
+    // replay claims its shutdown admission inside the slot and settles it in a
+    // `finally`, whatever the send it hands to does.
     expect((sm as unknown as { sendAdmissions: Map<symbol, unknown> }).sendAdmissions.size).toBe(0)
   })
 })

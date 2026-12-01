@@ -1,6 +1,6 @@
 import { PRODUCT_NAME } from '../branding.ts';
-import { query, createSdkMcpServer, tool, AbortError, type Query, type SDKMessage, type SDKUserMessage, type SDKAssistantMessageError, type Options } from '@anthropic-ai/claude-agent-sdk';
-import { getDefaultOptions, resetClaudeConfigCheck, logSdkCliVersion } from './options.ts';
+import { query, tool, AbortError, type Query, type SDKMessage, type SDKUserMessage, type SDKAssistantMessageError, type Options } from '@anthropic-ai/claude-agent-sdk';
+import { getDefaultOptions, getTextCompletionOptions, resetClaudeConfigCheck, logSdkCliVersion } from './options.ts';
 // Local type for SDK user message content blocks (text, image, document)
 // Replaces import from @anthropic-ai/sdk/resources — keeps SDK as agent-only dependency
 type ContentBlockParam =
@@ -17,13 +17,11 @@ import { mapClaudeSdkAssistantError, type ClaudeSdkApiError } from './claude-sdk
 import { runErrorDiagnostics } from './diagnostics.ts';
 import { loadStoredConfig, loadConfigDefaults, type Workspace, type AuthType, getDefaultLlmConnection, getLlmConnection } from '../config/storage.ts';
 import { getValidClaudeOAuthToken } from '../auth/state.ts';
-import {
-  clearClaudeBedrockRoutingEnvVars,
-  resolveAuthEnvVars,
-} from '../config/llm-connections.ts';
+import { largePdfNote, shouldInlinePdf } from './pdf-inline.ts';
+import { resolveAuthEnvVars } from '../config/llm-connections.ts';
 import type { McpClientPool } from '../mcp/mcp-pool.ts';
 import { proxyToolName } from '../mcp/proxy-tool-name.ts';
-import { loadPlanFromPath, type SessionConfig as Session } from '../sessions/storage.ts';
+import { loadPlanFromPath } from '../sessions/storage.ts';
 import { loadProjectById, getProjectAssetsPath, listProjectAssets, getProjectMemoryPath, loadProjectMemory } from '../projects/storage.ts';
 import { DEFAULT_MODEL, isClaudeModel, isAdaptiveThinkingAlwaysOnModel, getDefaultSummarizationModel, getModelContextWindow, getModelSupportsFastMode } from '../config/models.ts';
 import { getCredentialManager } from '../credentials/index.ts';
@@ -35,14 +33,16 @@ import { debug } from '../utils/debug.ts';
 import { prepareToolResultForContext } from './tool-result-context.ts';
 import { estimateTokensDensityAware, guardLargeResult, tokenLimitFor } from '../utils/large-response.ts';
 import { PendingSteers } from './backend/claude/pending-steers.ts';
+import { authFailureError, type ClaudeAuthFailure } from './backend/claude/auth-failure.ts';
 import type { RedirectMetadata, PendingSteer } from './backend/types.ts';
 import { SourceActivationDrainController } from './source-activation-drain.ts';
 import { createPushableInputStream, type PushableInputStream } from './backend/claude/persistent-input.ts';
 // fork(PLAN-011): settings-driven keep-alive (env var still wins). See keep-alive-setting.ts.
 // We keep our isKeepBackgroundTasksAliveEnabled() over upstream's resolveKeepBackgroundTasksAlive()
-// (see usages below); upstream's new classifyClaudeTaskNotification is additive and adopted.
+// (see usages below); upstream's classifyClaudeTaskNotification/Progress and live MCP servers are adopted.
 import { isKeepBackgroundTasksAliveEnabled } from './backend/claude/keep-alive-setting.ts';
-import { classifyClaudeTaskNotification } from './backend/claude/task-notification.ts';
+import { createToolServer, liveMcpServers, mcpServerChanges, mcpServerSignature, waitForIdleMcpServers, waitForMcpServers, type LiveMcpServers, type ToolServer } from './backend/claude/live-mcp-servers.ts';
+import { classifyClaudeTaskNotification, classifyClaudeTaskProgress } from './backend/claude/task-notification.ts';
 import {
   getSessionPlansDir,
   getLastPlanFilePath,
@@ -53,7 +53,7 @@ import {
   cleanupSessionScopedTools,
   type AuthRequest,
 } from './session-scoped-tools.ts';
-import { type AutomationSystem, type SdkAutomationCallbackMatcher, type SdkAutomationInput } from '../automations/index.ts';
+import { type SdkAutomationCallbackMatcher, type SdkAutomationInput } from '../automations/index.ts';
 import {
   getPermissionMode,
   getPermissionModeDiagnostics,
@@ -83,7 +83,8 @@ import {
 } from './core/pre-tool-use.ts';
 import { applyGuardedModeCheck, needsGuardedModeCheck } from './core/guarded-mode.ts';
 import { getRtkPath } from './core/rtk-detector.ts';
-import { getRtkEnabled, getRtkExcludeCommands } from '../config/storage.ts';
+import { getRtkEnabled, getRtkExcludeCommands, getSubagentModel } from '../config/storage.ts';
+import { chooseSubagentModel } from './core/subagent-model.ts';
 import type { RtkContext } from './core/rtk-rewrite.ts';
 import { type ThinkingLevel, THINKING_TO_EFFORT, getThinkingTokens, DEFAULT_THINKING_LEVEL } from './thinking-levels.ts';
 import { generateConversationSummary } from './conversation-summary.ts';
@@ -121,6 +122,8 @@ const HANDOFF_TOOL_NAMES = new Set([
 ]);
 /** How long a handoff interrupt waits for the handing-off tool's result before interrupting anyway. */
 const HANDOFF_RESULT_WAIT_MS = 3_000;
+/** A stopped turn the CLI has not ended (with its `result`) by then is hard-stopped after all. */
+const STOPPED_TURN_RESULT_WAIT_MS = 10_000;
 
 // Re-export permission mode functions for application usage
 export {
@@ -141,6 +144,8 @@ export type { AgentEvent };
 
 // Stateless tool matching — pure functions for SDK message → AgentEvent conversion
 import { ToolIndex, parseWorkflowIdFromTranscriptPath } from './tool-matching.ts';
+import { isCanonicalBrowserToolName } from './browser-tool-names.ts';
+import { keepPasswordEntryLines } from './browser-tool-redaction.ts';
 
 // Claude event adapter — extracts SDK message → AgentEvent conversion into testable class
 import { ClaudeEventAdapter, buildWindowsSkillsDirError as buildWindowsSkillsDirErrorFn } from './backend/claude/event-adapter.ts';
@@ -173,11 +178,12 @@ export function resolveClaudeThinkingOptions(args: {
   const isClaude = isClaudeModel(model);
   const effort = THINKING_TO_EFFORT[thinkingLevel];
   const isHaiku = model.toLowerCase().includes('haiku');
-  const supportsAdaptiveThinking = isClaude && !isHaiku;
-  // Always-on adaptive thinking models (Fable/Mythos, Opus 5.5) reject
+  // Always-on adaptive thinking models (Fable/Mythos, the 5.5 family) reject
   // `thinking: { type: 'disabled' }`. There's no way to turn thinking off;
   // the lowest we can go is adaptive + 'low' effort.
   const adaptiveAlwaysOn = isAdaptiveThinkingAlwaysOnModel(model);
+  // Haiku before 5.5 has budget-based thinking only; Haiku 5.5 is adaptive-only.
+  const supportsAdaptiveThinking = isClaude && (!isHaiku || adaptiveAlwaysOn);
 
   if (minimizeThinking || !isClaude || !effort) {
     if (adaptiveAlwaysOn) {
@@ -209,65 +215,21 @@ export function claudeThinkingKey(thinking: Partial<Options>): string {
   });
 }
 
-/** Bound for applying thinking to a live query before a turn: the turn never waits longer. */
+/** Bound for applying the model or thinking to a live query before a turn: the turn never waits longer. */
 const LIVE_THINKING_UPDATE_TIMEOUT_MS = 2_000;
 
-export interface ClaudeAgentConfig {
-  workspace: Workspace;
-  session?: Session;           // Current session (primary isolation boundary)
-  mcpToken?: string;           // Override token (for testing)
-  model?: string;
-  thinkingLevel?: ThinkingLevel; // Initial thinking level (defaults to 'medium')
-  onSdkSessionIdUpdate?: (sdkSessionId: string) => void;  // Callback when SDK session ID is captured
-  onSdkSessionIdCleared?: () => void;  // Callback when SDK session ID is cleared (e.g., after failed resume)
-  /**
-   * Callback when branch-fork metadata is invalidated (parent cwd missing on this machine,
-   * or SDK fork spawn failed). Clears branchFromSdk* + sdkSessionId atomically.
-   * See BackendConfig.onBranchForkInvalidated for details.
-   */
-  onBranchForkInvalidated?: () => void;
-  /**
-   * Callback to get recent messages for recovery context.
-   * Called when SDK resume fails and we need to inject previous conversation context into retry.
-   * Returns last N user/assistant message pairs for context injection.
-   */
-  getRecoveryMessages?: () => RecoveryMessage[];
-  /** All parent messages for branch fork fallback (summarized via mini on fork failure). */
-  getBranchFallbackMessages?: () => RecoveryMessage[];
-  /** Branch seed messages for seeded-fresh-session context strategy. */
-  getBranchSeedMessages?: () => RecoveryMessage[];
-  /** Mark branch seed as applied (called after first injection). */
-  markBranchSeedApplied?: () => void;
-  /** Get transferred session summary for cross-server session context. */
-  getTransferredSessionSummary?: () => string | null;
-  /** Mark transferred session summary as applied. */
-  markTransferredSessionSummaryApplied?: () => void;
-  isHeadless?: boolean;        // Running in headless mode (disables interactive tools)
-  /** Skip agent-level config file watching (server already owns a workspace-level watcher) */
-  skipConfigWatcher?: boolean;
-  debugMode?: {                // Debug mode configuration (when running in dev)
-    enabled: boolean;          // Whether debug mode is active
-    logFilePath?: string;      // Path to the log file for querying
-  };
-  /** System prompt preset for mini agents ('default' | 'mini' or custom string) */
-  systemPromptPreset?: 'default' | 'mini' | string;
-  /** Workspace-level AutomationSystem instance (shared across all agents in the workspace) */
-  automationSystem?: AutomationSystem;
-  /**
-   * Per-session environment variable overrides for the SDK subprocess.
-   * Used to pass connection-specific config like ANTHROPIC_BASE_URL that
-   * must not be clobbered by concurrent sessions.
-   */
-  envOverrides?: Record<string, string>;
-  /** Mini/utility model for summarization, title generation, and mini completions. */
-  miniModel?: string;
-  /** Centralized MCP client pool for source tool execution. */
-  mcpPool?: McpClientPool;
-  /** LLM connection slug for credential lookup in postInit(). */
-  connectionSlug?: string;
-  /** Enable 1M context window for current Opus models. Default: true. Set false to use 200K and conserve usage limits. */
-  enable1MContext?: boolean;
-}
+/** Bound for setting a turn's MCP servers on a live query and their connecting (in-process: milliseconds). */
+const LIVE_MCP_UPDATE_TIMEOUT_MS = 5_000;
+
+/** How long a turn waits for a server it would remove to finish its calls in flight before leaving it for later. */
+const LIVE_MCP_IDLE_WAIT_MS = 1_000;
+
+/**
+ * ClaudeAgent's config is the backend config (the provider is implied). The constructor passes it to
+ * BaseAgent whole, so every BackendConfig field reaches `this.config`: a hand-copied field list here
+ * once dropped each field added later (agentProfile, enable1MContext, autoCompactWindow, onImageResize).
+ */
+export type ClaudeAgentConfig = Omit<BackendConfig, 'provider'>;
 
 // Permission request tracking
 interface PendingPermission {
@@ -460,8 +422,8 @@ const SOURCE_TOOL_INTENT = z.string().describe('REQUIRED: What you are trying to
  * as the server key and original tool names to get the correct final names
  * (e.g., `mcp__linear__createIssue`).
  */
-function createSourceProxyServers(pool: McpClientPool): Record<string, ReturnType<typeof createSdkMcpServer>> {
-  const servers: Record<string, ReturnType<typeof createSdkMcpServer>> = {};
+function createSourceProxyServers(pool: McpClientPool): Record<string, ToolServer> {
+  const servers: Record<string, ToolServer> = {};
 
   for (const slug of pool.getConnectedSlugs()) {
     const mcpTools = pool.getTools(slug);
@@ -491,7 +453,7 @@ function createSourceProxyServers(pool: McpClientPool): Record<string, ReturnTyp
       );
     });
 
-    servers[slug] = createSdkMcpServer({
+    servers[slug] = createToolServer({
       name: `source-proxy-${slug}`,
       version: '1.0.0',
       tools: proxyTools,
@@ -506,7 +468,7 @@ const buildWindowsSkillsDirError = buildWindowsSkillsDirErrorFn;
 
 export class ClaudeAgent extends BaseAgent {
   protected backendName = 'Claude';
-  // Note: ClaudeAgentConfig is compatible with BackendConfig, so we use the inherited this.config
+  // The constructor's whole config is the inherited this.config (see ClaudeAgentConfig)
   private currentQuery: Query | null = null;
   private currentQueryAbortController: AbortController | null = null;
   private lastAbortReason: AbortReason | null = null;
@@ -539,6 +501,10 @@ export class ClaudeAgent extends BaseAgent {
   private lastStderrOutput: string[] = [];
   /** Accepted text steers, owned by the foreground turn. */
   private pendingSteers = new PendingSteers();
+  /** Why the last postInit() could not resolve this connection's credentials; null once it could. */
+  private authFailure: ClaudeAuthFailure | null = null;
+  /** This connection's credentials and endpoint for its CLI processes: the last successful postInit()'s, else config.connectionEnv. */
+  private connectionEnv: Record<string, string> | null = null;
 
 
   /**
@@ -566,6 +532,16 @@ export class ClaudeAgent extends BaseAgent {
    * or it is unknown (an update failed or timed out and may still land), so the next turn applies.
    */
   private persistentThinkingKey: string | null = null;
+  /**
+   * Model the live persistent query runs, as passed (with a `[1m]` suffix; '' for the CLI's default);
+   * null when there is no query or it is unknown (an update failed or timed out), so the next turn sets it.
+   */
+  private persistentModel: string | null = null;
+  /**
+   * MCP servers the live persistent query serves (liveMcpServers); null when there is no query or it
+   * is unknown (an update failed or timed out and may still land), so the next turn sets them all.
+   */
+  private persistentMcpServers: LiveMcpServers | null = null;
   /** True while the single always-on consumer loop is running. */
   /** The iterator the running consumer drains; a consumer only ever serves its own query. */
   private persistentConsumerIterator: AsyncIterator<SDKMessage> | null = null;
@@ -578,6 +554,12 @@ export class ClaudeAgent extends BaseAgent {
   private activeTurnState: { aborted: boolean } | null = null;
   /** Sink for background task events that arrive between turns (wired by the session layer). */
   private onBackgroundEvent: ((event: AgentEvent) => void) | null = null;
+
+  /**
+   * A turn stopped with `stopTurn` that the CLI has not ended yet. Its leftover messages, up to and
+   * including its `result`, belong to no turn (least of all the next one, already waiting).
+   */
+  private stoppedTurn: { fallback: ReturnType<typeof setTimeout> } | null = null;
 
   /**
    * Tear down the persistent query. Idempotent, and the single funnel for ALL
@@ -599,8 +581,14 @@ export class ClaudeAgent extends BaseAgent {
     this.persistentIterator = null;
     this.persistentAbortController = null;
     this.persistentThinkingKey = null;
+    this.persistentModel = null;
+    this.persistentMcpServers = null;
     this.activeTurnChannel = null;
     this.activeTurnState = null;
+    if (this.stoppedTurn) clearTimeout(this.stoppedTurn.fallback);
+    this.stoppedTurn = null;
+    // A dead query can't stop tasks: stopBackgroundTask must report "not running", not reject
+    this.currentQuery = null;
   }
 
   /**
@@ -612,8 +600,9 @@ export class ClaudeAgent extends BaseAgent {
    * query (the subprocess, and its background sub-agents, stay alive).
    *
    * The query reads its options only when it is created, so a later turn's
-   * thinking (the session level, or a per-turn override) is applied to the live
-   * query before its message is pushed.
+   * model (picked mid-session), thinking (the session level, or a per-turn
+   * override) and MCP servers (a source turned on or off since) are applied
+   * to the live query before its message is pushed.
    */
   private async beginPersistentTurn(prompt: SDKUserMessage, options: Options, thinking: Partial<Options>): Promise<AsyncIterable<SDKMessage>> {
     if (!this.persistentInput || !this.currentQuery) {
@@ -622,6 +611,8 @@ export class ClaudeAgent extends BaseAgent {
       this.persistentAbortController = this.currentQueryAbortController;
       this.currentQuery = query({ prompt: this.persistentInput.stream, options });
       this.persistentThinkingKey = claudeThinkingKey(thinking);
+      this.persistentModel = options.model ?? '';
+      this.persistentMcpServers = liveMcpServers(options.mcpServers ?? {});
       this.persistentIterator = this.currentQuery[Symbol.asyncIterator]();
       this.startPersistentConsumer();
     } else {
@@ -630,7 +621,11 @@ export class ClaudeAgent extends BaseAgent {
       if (this.persistentAbortController) {
         this.currentQueryAbortController = this.persistentAbortController;
       }
-      await this.syncPersistentThinking(thinking);
+      // The model first: the effort to apply can depend on it
+      await Promise.all([
+        this.syncPersistentModel(options.model).then(() => this.syncPersistentThinking(thinking)),
+        this.syncPersistentMcpServers(options.mcpServers),
+      ]);
       // Stopped meanwhile (forceAbort drops currentQuery at once; the SDK rejects the pending
       // settings call before the query itself finishes): do not start the turn on a dying query.
       if (!this.persistentInput || !this.currentQuery) throw new AbortError('Persistent query closed while preparing the turn');
@@ -640,6 +635,34 @@ export class ClaudeAgent extends BaseAgent {
     this.activeTurnState = { aborted: false };
     this.persistentInput.push(prompt);
     return channel.stream;
+  }
+
+  /**
+   * Apply this turn's model to the live persistent query: a model picked mid-session used to reach a
+   * running Claude session only when its query restarted. Best effort and bounded like the thinking
+   * update. When the CLI moves the session to a fallback model by itself (refusal fallback), that
+   * model becomes the session's model in Craft too (SessionManager, `model_refusal`), so the next
+   * turn sets it again as Craft passes it (with its 1M suffix).
+   */
+  private async syncPersistentModel(model: string | undefined): Promise<void> {
+    const live = this.currentQuery;
+    const key = model ?? '';
+    if (!live || key === this.persistentModel) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const applied = await Promise.race([
+        live.setModel(model).then(() => true),
+        new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), LIVE_THINKING_UPDATE_TIMEOUT_MS); }),
+      ]);
+      // A timed-out update may still land: the model is unknown until the next turn sets it again.
+      this.persistentModel = applied ? key : null;
+      debug(applied ? `[chat] Set the live query's model to ${model ?? 'the default'}` : '[chat] Setting the live query\'s model timed out; retrying next turn');
+    } catch (error) {
+      this.persistentModel = null;
+      debug(`[chat] Could not set the live query's model: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -680,6 +703,67 @@ export class ClaudeAgent extends BaseAgent {
   }
 
   /**
+   * Set this turn's MCP servers on the live persistent query, so a source turned on or off since the
+   * query started (and a session tool set that changed with it) reaches the session at this turn, not
+   * only after a restart. Best effort and bounded like the thinking update: on failure or timeout the
+   * turn runs with the query's current servers and the next turn sets them all again.
+   *
+   * A server to remove or replace that is still answering a call (a background agent's: the session's
+   * own turn has not started) stays as it is, so the call is not failed; a later turn retries.
+   */
+  private async syncPersistentMcpServers(servers: Options['mcpServers']): Promise<void> {
+    const live = this.currentQuery;
+    if (!live || !servers) return;
+    const current = this.persistentMcpServers;
+    const changes = mcpServerChanges(current, servers);
+    if (!changes) return;
+    const deadline = Date.now() + LIVE_MCP_UPDATE_TIMEOUT_MS;
+    const apply = async () => {
+      const busy = current
+        ? await waitForIdleMcpServers(current, [...changes.replaced, ...changes.dropped], Math.min(deadline, Date.now() + LIVE_MCP_IDLE_WAIT_MS))
+        : [];
+      const target = { ...servers, ...Object.fromEntries(busy.map(name => [name, current!.get(name)!.config])) };
+      const kept = [...changes.unchanged, ...busy];
+      // The SDK keeps the instance it has under a name, so a server whose tools changed is removed first
+      const removed = changes.replaced.some(name => !busy.includes(name))
+        ? (await live.setMcpServers(Object.fromEntries(kept.map(name => [name, target[name]!])))).removed
+        : [];
+      const result = await live.setMcpServers(target);
+      const unconnected = await waitForMcpServers(live, result.added, deadline);
+      return { ...result, removed: [...removed, ...result.removed], unconnected, busy, target };
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        apply(),
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), LIVE_MCP_UPDATE_TIMEOUT_MS); }),
+      ]);
+      if (!result) {
+        this.persistentMcpServers = null;
+        debug('[chat] Setting MCP servers on the live query timed out; retrying next turn');
+        return;
+      }
+      // The SDK uses a server it added; one it kept stays the instance it had (a busy server, with
+      // what it served, so the next turn tries again). One that did not connect is unknown.
+      const unconnected = new Set([...Object.keys(result.errors), ...result.unconnected]);
+      const next: LiveMcpServers = new Map();
+      for (const [name, config] of Object.entries(result.target)) {
+        const kept = !result.added.includes(name) ? current?.get(name) : undefined;
+        next.set(name, unconnected.has(name) ? { config, signature: null } : kept ?? { config, signature: mcpServerSignature(config) });
+      }
+      this.persistentMcpServers = next;
+      debug(`[chat] Set MCP servers on the live query: added [${result.added.join(', ')}], removed [${result.removed.join(', ')}]`);
+      if (result.busy.length > 0) debug(`[chat] MCP servers still answering calls, left for a later turn: [${result.busy.join(', ')}]`);
+      for (const name of unconnected) debug(`[chat] MCP server "${name}" did not connect to the live query${result.errors[name] ? `: ${result.errors[name]}` : ''}`);
+    } catch (error) {
+      this.persistentMcpServers = null;
+      debug(`[chat] Could not set MCP servers on the live query: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * The single always-on consumer — the SOLE caller of the persistent iterator's
    * `.next()` (so there is never a concurrent `.next()`). Routes each SDK message
    * to the active turn's channel; on that turn's `result` it ends the channel
@@ -700,6 +784,16 @@ export class ClaudeAgent extends BaseAgent {
           if (done) break;
           // A newer query took over: this one's leftover messages belong to no turn.
           if (this.persistentIterator !== iterator) continue;
+          if (this.stoppedTurn) {
+            // The stopped turn's remains: background notifications still count, the rest is dropped.
+            if ((value as { type?: string } | undefined)?.type === 'result') {
+              clearTimeout(this.stoppedTurn.fallback);
+              this.stoppedTurn = null;
+            } else {
+              this.routeBackgroundMessage(value);
+            }
+            continue;
+          }
           const channel = this.activeTurnChannel;
           if (channel) {
             channel.push(value);
@@ -727,12 +821,21 @@ export class ClaudeAgent extends BaseAgent {
 
   /**
    * Convert a between-turns background SDK message to an AgentEvent and emit it
-   * via `onBackgroundEvent`. Only terminal task notifications are forwarded (the
-   * important signal — completion/failure); progress ticks between turns are
-   * cosmetic (the UI derives elapsed from startTime). Uses the same notification
-   * classifier as the turn-scoped event adapter so validation cannot drift.
+   * via `onBackgroundEvent`: terminal task notifications (completion/failure) and
+   * the activity of the session's own tasks (what the task-chip card shows while
+   * it runs). Elapsed-time ticks stay dropped: the UI derives elapsed from
+   * startTime. Uses the same classifiers as the turn-scoped event adapter so
+   * validation cannot drift.
    */
   private routeBackgroundMessage(message: SDKMessage): void {
+    const activity = classifyClaudeTaskProgress(message);
+    if (activity) {
+      if (this.eventAdapter?.wasLaunchedByMainAgent(activity.taskId, activity.toolUseId)) {
+        this.onBackgroundEvent?.({ type: 'task_activity', ...activity });
+      }
+      return;
+    }
+
     const classification = classifyClaudeTaskNotification(message);
     if (classification.kind === 'valid') {
       const { taskId, toolUseId } = classification.notification;
@@ -774,6 +877,18 @@ export class ClaudeAgent extends BaseAgent {
   /** Wire the between-turns background-event sink (SessionManager forwards to registry/renderer). */
   setBackgroundEventSink(sink: ((event: AgentEvent) => void) | null): void {
     this.onBackgroundEvent = sink;
+  }
+
+  /**
+   * Stop one background task (shell, agent or workflow) through the live query. The SDK confirms
+   * with a task_notification (status 'stopped'), which resolves the task's chip. False when no query
+   * is alive: the task ended with the subprocess that ran it.
+   */
+  async stopBackgroundTask(taskId: string): Promise<boolean> {
+    const live = this.currentQuery;
+    if (!live) return false;
+    await live.stopTask(taskId);
+    return true;
   }
 
   /**
@@ -842,6 +957,8 @@ export class ClaudeAgent extends BaseAgent {
   private toolHandoff: { interrupt: boolean; timer: ReturnType<typeof setTimeout> | null } | null = null;
   /** Test seam for `HANDOFF_RESULT_WAIT_MS`. */
   private handoffResultWaitMs?: number;
+  /** Test seam for STOPPED_TURN_RESULT_WAIT_MS. */
+  private stoppedTurnResultWaitMs?: number;
 
   // Callback when authentication is requested (unified auth flow)
   // This follows the SubmitPlan pattern:
@@ -866,42 +983,16 @@ export class ClaudeAgent extends BaseAgent {
     // Resolve model: prioritize session model > config model > current Anthropic default.
     const model = config.session?.model ?? config.model ?? DEFAULT_MODEL;
 
-    // Build BackendConfig for BaseAgent
     // Context window from registry (1M for Opus/Sonnet 4.6, 200K for others)
     const CLAUDE_CONTEXT_WINDOW = getModelContextWindow(model) ?? 200_000;
-    const backendConfig: BackendConfig = {
-      provider: 'anthropic',
-      workspace: config.workspace,
-      session: config.session,
-      model,
-      thinkingLevel: config.thinkingLevel,
-      mcpToken: config.mcpToken,
-      isHeadless: config.isHeadless,
-      skipConfigWatcher: config.skipConfigWatcher,
-      debugMode: config.debugMode,
-      systemPromptPreset: config.systemPromptPreset,
-      onSdkSessionIdUpdate: config.onSdkSessionIdUpdate,
-      onSdkSessionIdCleared: config.onSdkSessionIdCleared,
-      onBranchForkInvalidated: config.onBranchForkInvalidated,
-      getRecoveryMessages: config.getRecoveryMessages,
-      getBranchFallbackMessages: config.getBranchFallbackMessages,
-      getBranchSeedMessages: config.getBranchSeedMessages,
-      markBranchSeedApplied: config.markBranchSeedApplied,
-      getTransferredSessionSummary: config.getTransferredSessionSummary,
-      markTransferredSessionSummaryApplied: config.markTransferredSessionSummaryApplied,
-      envOverrides: config.envOverrides,
-      miniModel: config.miniModel,
-      mcpPool: config.mcpPool,
-      connectionSlug: config.connectionSlug,
-      automationSystem: config.automationSystem,
-    };
 
-    // Call BaseAgent constructor - initializes model, thinkingLevel, permissionManager, sourceManager, etc.
-    // The inherited this.config is set by super() and compatible with ClaudeAgentConfig
-    super(backendConfig, DEFAULT_MODEL, CLAUDE_CONTEXT_WINDOW);
+    // BaseAgent gets the whole config as this.config (and initializes model, thinkingLevel, profile,
+    // permissionManager, sourceManager, etc.). Never rebuild it from a field list: see ClaudeAgentConfig.
+    super({ ...config, provider: 'anthropic', model }, DEFAULT_MODEL, CLAUDE_CONTEXT_WINDOW);
 
     this.isHeadless = config.isHeadless ?? false;
     this.automationSystem = config.automationSystem;
+    this.connectionEnv = config.connectionEnv ?? null;
 
     // Initialize event adapter for SDK message → AgentEvent conversion
     this.eventAdapter = new ClaudeEventAdapter({
@@ -965,48 +1056,81 @@ export class ClaudeAgent extends BaseAgent {
    * Post-construction auth setup.
    * Fetches credentials and sets process.env before the SDK subprocess spawns.
    * The subprocess spawns lazily on first chat(), so postInit() is early enough.
+   * A failure is recorded, and turns and completions then fail closed (recheckAuthFailure).
    */
   override async postInit(): Promise<PostInitResult> {
+    try {
+      return await this.injectConnectionAuth();
+    } catch (error) {
+      // The credential store could not be read or written: fail closed like any other failure,
+      // or the next turn would start the CLI with whatever process.env holds. The credentials
+      // may be fine, so it is a retryable error, not an expired sign-in.
+      const message = error instanceof Error ? error.message : String(error);
+      return this.recordAuthFailure({
+        kind: 'unavailable',
+        warning: `Could not resolve credentials for ${this.config.connectionSlug}: ${message}`,
+      });
+    }
+  }
+
+  private async injectConnectionAuth(): Promise<PostInitResult> {
     const slug = this.config.connectionSlug;
     if (!slug) {
-      return { authInjected: false, authWarning: 'No connection slug available', authWarningLevel: 'error' };
+      return this.recordAuthFailure({ kind: 'connection', warning: 'No connection slug available' });
     }
 
     const connection = getLlmConnection(slug);
     if (!connection) {
-      return { authInjected: false, authWarning: `Connection not found: ${slug}`, authWarningLevel: 'error' };
+      return this.recordAuthFailure({ kind: 'connection', warning: `Connection not found: ${slug}` });
     }
-
-    // Clear all auth env vars first for clean state.
-    // Claude subprocesses must never inherit Bedrock-routing toggles from a
-    // previous connection or parent process environment.
-    delete process.env.ANTHROPIC_API_KEY;
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
-    delete process.env.ANTHROPIC_BASE_URL;
-    clearClaudeBedrockRoutingEnvVars();
 
     // Resolve auth env vars via shared utility
     const manager = getCredentialManager();
-    const result = await resolveAuthEnvVars(connection, slug, manager, getValidClaudeOAuthToken);
+    let transientRefreshError: string | undefined;
+    const result = await resolveAuthEnvVars(connection, slug, manager, async (connectionSlug) => {
+      const token = await getValidClaudeOAuthToken(connectionSlug);
+      transientRefreshError = token.transientRefreshError;
+      return token;
+    });
 
     if (!result.success) {
-      return { authInjected: false, authWarning: result.warning, authWarningLevel: 'error' };
+      return this.recordAuthFailure({
+        kind: connection.authType === 'oauth' ? 'oauth' : 'api_key',
+        warning: result.warning ?? `No credentials for: ${slug}`,
+        transientRefreshError,
+      });
     }
+    this.authFailure = null;
 
-    // Apply env vars to process.env (for SDK subprocess) and envOverrides (per-session isolation)
-    for (const [key, value] of Object.entries(result.envVars)) {
-      process.env[key] = value;
-    }
-
-    // Pass mini model to SDK subprocess so built-in tools like WebFetch
-    // use the correct summarization model (instead of hardcoded Haiku).
-    // This is critical for custom providers where the default Haiku model ID
-    // doesn't exist on the provider's endpoint.
-    if (this.config.miniModel) {
-      process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = this.config.miniModel;
-    }
+    // Only this agent's CLI processes start with these (buildClaudeSubprocessEnv), never
+    // process.env: every process the app starts would inherit them, the Pi subprocess and the
+    // shell commands its agent runs included.
+    this.connectionEnv = {
+      ...result.envVars,
+      // Built-in tools like WebFetch summarize with the "Haiku" model: the connection's mini
+      // model, whose id a custom provider's endpoint knows (Claude's Haiku id may not exist there).
+      ...(this.config.miniModel ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: this.config.miniModel } : {}),
+    };
 
     return { authInjected: true };
+  }
+
+  private recordAuthFailure(failure: ClaudeAuthFailure): PostInitResult {
+    this.authFailure = failure;
+    this.connectionEnv = null;
+    return { authInjected: false, authWarning: failure.warning, authWarningLevel: 'error' };
+  }
+
+  /**
+   * Fail closed: without its connection's credentials the CLI would sign in with
+   * whatever it finds (another session's token left in process.env, or the
+   * user's own Claude Code login). A recorded failure gets one more postInit(),
+   * since it may have passed (network back, signed in again); returns what
+   * still fails, or null.
+   */
+  private async recheckAuthFailure(): Promise<ClaudeAuthFailure | null> {
+    if (this.authFailure) await this.postInit();
+    return this.authFailure;
   }
 
   // Config watcher methods (startConfigWatcher, stopConfigWatcher) are now inherited from BaseAgent
@@ -1014,6 +1138,12 @@ export class ClaudeAgent extends BaseAgent {
 
   // "Always Allow" keys come with each prompt (PromptInfo.remember) and are applied via
   // this.permissionManager.remember(); see core/permission-remember.ts
+
+  /** Whether this session talks to Anthropic directly, where the Agent tool's model aliases resolve. */
+  private usesFirstPartyClaude(): boolean {
+    const connection = this.config.connectionSlug ? getLlmConnection(this.config.connectionSlug) : null;
+    return connection?.providerType === 'anthropic' && (connection.authType === 'oauth' || connection.authType === 'api_key');
+  }
 
   /**
    * Respond to a pending permission request.
@@ -1068,6 +1198,14 @@ export class ClaudeAgent extends BaseAgent {
     this.toolHandoff = null;
 
     try {
+      // Never start the CLI without this connection's credentials (see recheckAuthFailure).
+      const authFailure = await this.recheckAuthFailure();
+      if (authFailure) {
+        yield { type: 'typed_error', error: authFailureError(authFailure) };
+        yield { type: 'complete' };
+        return;
+      }
+
       const sessionId = this.config.session?.id || `temp-${Date.now()}`;
 
       // fork(PLAN-011): re-snapshot the settings-driven keep-alive flag per turn so a
@@ -1156,7 +1294,11 @@ export class ClaudeAgent extends BaseAgent {
       // Build full MCP servers set first, then filter for mini agents
       const fullMcpServers: Options['mcpServers'] = {
         // Session-scoped tools (SubmitPlan, source_test, update_user_preferences, transform_data, etc.)
-        session: getSessionScopedTools(sessionId, this.workspaceRootPath),
+        session: getSessionScopedTools(sessionId, this.workspaceRootPath, undefined, {
+          profile: this._agentProfile,
+          hasEnabledSources: this.sourceManager.getIntendedSlugs().size > 0,
+          hasProject: !!this.config.session?.projectId,
+        }),
         // Per-source proxy servers from centralized MCP pool (MCP + API sources)
         // Each source gets its own SDK server keyed by slug (e.g., 'linear', 'github', 'gmail')
         // so the SDK produces correct tool names: mcp__{slug}__{toolName}
@@ -1174,11 +1316,10 @@ export class ClaudeAgent extends BaseAgent {
       const model = this._model;
 
       // Log provider context for diagnostics (custom base URL = third-party provider)
-      const defaultConnSlug = getDefaultLlmConnection();
-      const defaultConn = defaultConnSlug ? getLlmConnection(defaultConnSlug) : null;
-      const activeBaseUrl = defaultConn?.baseUrl;
+      const connSlug = this.config.connectionSlug ?? getDefaultLlmConnection();
+      const activeBaseUrl = connSlug ? getLlmConnection(connSlug)?.baseUrl : undefined;
       if (activeBaseUrl) {
-        debug(`[chat] Custom provider: baseUrl=${activeBaseUrl}, model=${model}, hasApiKey=${!!process.env.ANTHROPIC_API_KEY}`);
+        debug(`[chat] Custom provider: baseUrl=${activeBaseUrl}, model=${model}, hasApiKey=${!!this.connectionEnv?.ANTHROPIC_API_KEY}`);
       }
 
       // A per-turn override (adaptive thinking) applies to this turn only.
@@ -1242,11 +1383,15 @@ export class ClaudeAgent extends BaseAgent {
       const resolvedCwd = this.resolveSpawnCwd({ isRetry: _isRetry, sessionId });
 
       const options: Options = {
-        ...getDefaultOptions(this.config.envOverrides),
+        ...getDefaultOptions(this.config.envOverrides, this.connectionEnv ?? undefined),
         model: effectiveModel,
+        // fork: fast mode, plus upstream's earlier auto-compact (the SDK default is the model's full
+        // window, 1M on first-party Opus even without the [1m] suffix; every call re-reads the whole
+        // context). Subagents inherit it.
         settings: {
           fastMode: effectiveFastMode,
           fastModePerSessionOptIn: true,
+          ...(this.config.autoCompactWindow ? { autoCompactWindow: this.config.autoCompactWindow } : {}),
         },
         // Capture stderr from SDK subprocess for error diagnostics
         // This helps identify why sessions fail with "process exited with code 1"
@@ -1314,6 +1459,7 @@ export class ClaudeAgent extends BaseAgent {
                 undefined, // backendName
                 this.pinnedIncludeCoAuthoredBy ?? undefined,
                 this.pinnedProjectContext ?? undefined,
+                this._agentProfile,
               ),
             },
         // Use sdkCwd for SDK session storage - this is set once at session creation and never changes.
@@ -1338,9 +1484,9 @@ export class ClaudeAgent extends BaseAgent {
         // This allows Safe Mode to properly allow read-only bash commands without SDK interference
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,
-        // User hooks from automations.json are merged with internal hooks
+        // Internal hooks, merged with automation hooks from buildSdkHooks() — always
+        // empty today: agent events don't run automation actions (#1117)
         hooks: (() => {
-          // Build user-defined hooks from automations.json using the workspace-level AutomationSystem
           const userHooks: Partial<Record<string, SdkAutomationCallbackMatcher[]>> = this.automationSystem?.buildSdkHooks() ?? {};
           if (Object.keys(userHooks).length > 0) {
             debug('[CraftAgent] User SDK hooks loaded:', Object.keys(userHooks).join(', '));
@@ -1452,10 +1598,29 @@ export class ClaudeAgent extends BaseAgent {
                 });
               }
 
+              // Agent calls that name no model get the decision model's pick or the Settings default,
+              // when cheaper than the session's model (first-party Claude only: aliases may not resolve elsewhere).
+              const subagentModel = (checkResult.type === 'allow' || checkResult.type === 'modify')
+                && (input.tool_name === 'Agent' || input.tool_name === 'Task') && this.usesFirstPartyClaude()
+                ? await chooseSubagentModel(checkResult.type === 'modify' ? checkResult.input : toolInput, this._model, {
+                    configured: getSubagentModel(),
+                    picker: this.subagentModelPicker,
+                  })
+                : undefined;
+
               // Translate result to SDK format. The wrapper drains steers only
               // after this hook returns an emitting allow/modify result.
               switch (checkResult.type) {
                 case 'allow':
+                  if (subagentModel) {
+                    return {
+                      continue: true,
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        updatedInput: { ...toolInput, model: subagentModel },
+                      },
+                    };
+                  }
                   return { continue: true };
 
                 case 'modify':
@@ -1463,7 +1628,7 @@ export class ClaudeAgent extends BaseAgent {
                     continue: true,
                     hookSpecificOutput: {
                       hookEventName: 'PreToolUse' as const,
-                      updatedInput: checkResult.input,
+                      updatedInput: subagentModel ? { ...checkResult.input, model: subagentModel } : checkResult.input,
                     },
                   };
 
@@ -1481,47 +1646,8 @@ export class ClaudeAgent extends BaseAgent {
                   return blockWithReason(checkResult.reason);
                 }
 
-                case 'source_activation_needed': {
-                  const { sourceSlug, sourceExists } = checkResult;
-                  if (sourceExists && this.onSourceActivationRequest) {
-                    this.onDebug?.(`Source "${sourceSlug}" not active, attempting auto-enable...`);
-                    try {
-                      const activated = await this.onSourceActivationRequest(sourceSlug);
-                      if (activated) {
-                        this.onDebug?.(`Source "${sourceSlug}" auto-enabled successfully, tools available next turn`);
-                        return {
-                          continue: false,
-                          decision: 'block' as const,
-                          reason: `STOP. Source "${sourceSlug}" has been activated successfully. The tools will be available on the next turn. Do NOT try other tool names or approaches. Respond to the user now: tell them the source is now active and ask them to send their request again.`,
-                        };
-                      } else {
-                        return {
-                          continue: false,
-                          decision: 'block' as const,
-                          reason: `Source "${sourceSlug}" could not be activated. It may require authentication. Please check the source status and authenticate if needed.`,
-                        };
-                      }
-                    } catch (error) {
-                      return {
-                        continue: false,
-                        decision: 'block' as const,
-                        reason: `Failed to activate source "${sourceSlug}": ${error instanceof Error ? error.message : 'Unknown error'}`,
-                      };
-                    }
-                  } else if (sourceExists) {
-                    return {
-                      continue: false,
-                      decision: 'block' as const,
-                      reason: `Source "${sourceSlug}" is available but not enabled for this session. Please enable it in the sources panel.`,
-                    };
-                  } else {
-                    return {
-                      continue: false,
-                      decision: 'block' as const,
-                      reason: `Source "${sourceSlug}" could not be connected. It may need re-authentication, or the server may be unreachable. Check the source in the sidebar for details.`,
-                    };
-                  }
-                }
+                case 'source_activation_needed':
+                  return this.answerInactiveSourceCall(checkResult.sourceSlug, checkResult.sourceExists);
 
                 case 'call_llm_intercept':
                 case 'spawn_session_intercept':
@@ -1596,8 +1722,18 @@ export class ClaudeAgent extends BaseAgent {
           // Large MCP tool results (external servers, session tools) are saved to a file and
           // summarized or previewed BEFORE the model sees them. API tools (api_*) are guarded in
           // api-tools.ts already and come through unchanged.
+          // No matcher on purpose: a PostToolUse hook that matches a tool also stops the CLI
+          // (>=0.3.287) from detaching that call to the background when the user sends a message
+          // mid-turn. Craft never sees a detached call's late result (it reaches the model as a
+          // queued task notification), so keep every tool attached. The event adapter still
+          // renders a detached placeholder sensibly (`isDetachedToolCallResult`).
+          // Coding mode: a Bash `gh pr create` pins the PR it opened (pinCreatedPrHook). Hooks
+          // run in parallel on the original output; the two act on different tools.
           PostToolUse: [{
-            hooks: [async (input) => this.guardLargeMcpToolOutput(input)],
+            hooks: [
+              async (input) => this.guardLargeMcpToolOutput(input),
+              async (input) => this.pinCreatedPrHook(input),
+            ],
           }],
 
           // ═══════════════════════════════════════════════════════════════════════════
@@ -1840,7 +1976,7 @@ This is a branched conversation. All prior messages in this conversation are par
             // agent. The drain controller captures the descriptor on the first
             // triggering tool_result and short-circuits per-event handling for any
             // sibling tool_results / synthetic background events in the same
-            // adapted batch. The fire (yield source_activated + forceAbort) happens
+            // adapted batch. The fire (yield source_activated + end the turn) happens
             // at end-of-batch below, NOT here — see #790 for the symptoms when
             // siblings were dropped.
             if (sourceActivationDrain.observe(event, () => this.consumePendingSourceActivationRestart())) {
@@ -1870,9 +2006,8 @@ This is a branched conversation. All prior messages in this conversation are par
                     originalMessage: this.getCurrentTurnUserMessage() ?? userMessage,
                   };
 
-                  // Interrupt the turn - no point letting the model continue without the tools
-                  // The abort will cause the loop to exit and emit 'complete'
-                  this.forceAbort(AbortReason.SourceActivated);
+                  // End the turn - no point letting the model continue without the tools
+                  this.endTurnForSourceActivation();
                   return; // Exit the generator
                 } else {
                   this.onDebug?.(`Source "${sourceSlug}" activation failed (may need auth)`);
@@ -1913,7 +2048,12 @@ This is a branched conversation. All prior messages in this conversation are par
                 headroom: () => this.getHeadroomAdapter(),
               });
               if (prepared) {
-                yield prepared;
+                // The summary drops the output text; keep its password-entry lines, which the host
+                // needs to redact the stored input.
+                const result = isCanonicalBrowserToolName(event.toolName ?? '') && prepared.result !== event.result
+                  ? keepPasswordEntryLines(event.result, prepared.result)
+                  : prepared.result;
+                yield { ...prepared, result };
                 continue;
               }
             }
@@ -1979,12 +2119,12 @@ This is a branched conversation. All prior messages in this conversation are par
           // End-of-batch fire (#790): if the drain controller captured a
           // pending source-activation restart while iterating this adapted
           // SDK message, all sibling tool_results / interleaved synthetic
-          // events have now been yielded. Emit `source_activated` and abort.
+          // events have now been yielded. Emit `source_activated` and end the turn.
           const sourceActivationFire = sourceActivationDrain.shouldFireAtBoundary();
           if (sourceActivationFire) {
             this.onDebug?.(`source_test activated "${sourceActivationFire.sourceSlug}", drained sibling tool_results, restarting turn`);
             yield sourceActivationFire;
-            this.forceAbort(AbortReason.SourceActivated);
+            this.endTurnForSourceActivation();
             return;
           }
         }
@@ -2005,7 +2145,7 @@ This is a branched conversation. All prior messages in this conversation are par
         if (sourceActivationFireAtEnd) {
           this.onDebug?.(`source_test activated "${sourceActivationFireAtEnd.sourceSlug}", stream ended mid-batch, restarting turn`);
           yield sourceActivationFireAtEnd;
-          this.forceAbort(AbortReason.SourceActivated);
+          this.endTurnForSourceActivation();
           return;
         }
 
@@ -2374,8 +2514,10 @@ This is a branched conversation. All prior messages in this conversation are par
           // Run diagnostics to identify specific cause (2s timeout)
           // Derive authType from the default LLM connection
           const { getDefaultLlmConnection, getLlmConnection } = await import('../config/storage.ts');
-          const defaultConnSlug = getDefaultLlmConnection();
-          const connection = defaultConnSlug ? getLlmConnection(defaultConnSlug) : null;
+          // The session's own connection: its base URL is the endpoint the CLI used (the
+          // diagnostics fall back to process.env, which holds no connection's endpoint).
+          const connSlug = this.config.connectionSlug ?? getDefaultLlmConnection();
+          const connection = connSlug ? getLlmConnection(connSlug) : null;
           // Map connection authType to legacy AuthType format for diagnostics
           let diagnosticAuthType: AuthType | undefined;
           if (connection) {
@@ -2543,7 +2685,7 @@ This is a branched conversation. All prior messages in this conversation are par
     )
     const contextParts = this.promptBuilder.buildContextParts(
       { plansFolderPath: getSessionPlansPath(this.workspaceRootPath, this.modeSessionId) },
-      this.sourceManager.formatSourceState()
+      this.sourceManager.formatSourceState({ activeOnly: this._agentProfile === 'coding' })
     );
 
     parts.push(...contextParts);
@@ -2589,7 +2731,7 @@ This is a branched conversation. All prior messages in this conversation are par
     )
     const contextParts = this.promptBuilder.buildContextParts(
       { plansFolderPath: getSessionPlansPath(this.workspaceRootPath, this.modeSessionId) },
-      this.sourceManager.formatSourceState()
+      this.sourceManager.formatSourceState({ activeOnly: this._agentProfile === 'coding' })
     );
 
     for (const part of contextParts) {
@@ -2627,14 +2769,19 @@ This is a branched conversation. All prior messages in this conversation are par
             });
           }
         } else if (attachment.type === 'pdf' && attachment.base64) {
-          contentBlocks.push({
-            type: 'document',
-            source: {
-              type: 'base64',
-              media_type: 'application/pdf',
-              data: attachment.base64,
-            },
-          });
+          if (attachment.storedPath && !shouldInlinePdf(attachment)) {
+            // Too big for the request (32 MB API limit, re-sent every turn): read from disk
+            contentBlocks.push({ type: 'text', text: largePdfNote(attachment) });
+          } else {
+            contentBlocks.push({
+              type: 'document',
+              source: {
+                type: 'base64',
+                media_type: 'application/pdf',
+                data: attachment.base64,
+              },
+            });
+          }
         }
         // Text files: path info already added above, agent uses Read tool to access content
       }
@@ -2896,6 +3043,26 @@ This is a branched conversation. All prior messages in this conversation are par
   }
 
   /**
+   * PostToolUse, Coding mode: pin the PR a Bash `gh pr create` printed (`BaseAgent.pinCreatedPr`)
+   * and tell the model through `additionalContext`, so it doesn't pin it again with pr_bind.
+   */
+  private async pinCreatedPrHook(input: SdkAutomationInput): Promise<{
+    continue: boolean;
+    hookSpecificOutput?: { hookEventName: 'PostToolUse'; additionalContext: string };
+  }> {
+    if (input.hook_event_name !== 'PostToolUse' || input.tool_name !== 'Bash') return { continue: true };
+    // Typed as a string for automations; for Bash the SDK passes { stdout, stderr, interrupted }.
+    const response: unknown = input.tool_response;
+    const output = typeof response === 'string'
+      ? response
+      : [(response as { stdout?: unknown } | null)?.stdout, (response as { stderr?: unknown } | null)?.stderr]
+          .filter((part): part is string => typeof part === 'string')
+          .join('\n');
+    const note = await this.pinCreatedPr(input.tool_input?.command, output);
+    return note ? { continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: note } } : { continue: true };
+  }
+
+  /**
    * PostToolUse: replace a large MCP tool output with the saved-file form (summary or preview)
    * via `updatedToolOutput` (SDK 0.3.280+). The replacement keeps the SDK's shape, an array of
    * content blocks (an object makes the SDK fail the call), with non-text blocks kept as they are.
@@ -2981,6 +3148,92 @@ This is a branched conversation. All prior messages in this conversation are par
     void this.currentQuery?.interrupt().catch((error) => {
       this.debug(`Claude handoff interrupt failed: ${error instanceof Error ? error.message : String(error)}`);
     });
+  }
+
+  /**
+   * Stop the running turn but keep the persistent query, and with it the session's background
+   * agents, Workflows and shells, alive, like Esc in Claude Code. A Stop used to hard-abort the
+   * query, killing the background agents of a task step the user only meant to steer, so their
+   * work had to be redone (found 2026-10-11).
+   *
+   * The turn ends for the host at once. The CLI is interrupted cooperatively and still finishes
+   * the turn with a `result`, which the consumer drops. If that never comes, or the interrupt
+   * fails, the query is hard-stopped after all. Returns false without a live keep-alive turn: the
+   * caller then uses forceAbort.
+   */
+  stopTurn(reason: AbortReason = AbortReason.UserStop): boolean {
+    const query = this.currentQuery;
+    if (!query || !this.persistentInput || !this.activeTurnChannel) return false;
+    this.lastAbortReason = reason;
+    if (this.activeTurnState) this.activeTurnState.aborted = true;
+    this.activeTurnChannel.end();
+    this.activeTurnChannel = null;
+    this.activeTurnState = null;
+    this.pendingSteers.pause(); // Retain accepted messages for host recovery.
+    if (this.toolHandoff?.timer) clearTimeout(this.toolHandoff.timer);
+    this.toolHandoff = null;
+
+    if (this.stoppedTurn) clearTimeout(this.stoppedTurn.fallback);
+    const stopped = {
+      fallback: setTimeout(() => {
+        if (this.stoppedTurn !== stopped) return;
+        this.debug('[bg-lifecycle] stopped turn did not end; hard-stopping the query');
+        this.teardownPersistentQuery('stopped-turn-unresponsive');
+      }, this.stoppedTurnResultWaitMs ?? STOPPED_TURN_RESULT_WAIT_MS),
+    };
+    this.stoppedTurn = stopped;
+    void query.interrupt().catch((error) => {
+      if (this.stoppedTurn !== stopped) return;
+      this.debug(`[bg-lifecycle] stop interrupt failed, hard-stopping the query: ${error instanceof Error ? error.message : String(error)}`);
+      this.teardownPersistentQuery('stop-interrupt-failed');
+    });
+    return true;
+  }
+
+  /**
+   * PreToolUse answer for a call to a source the session has not enabled. The call is refused with
+   * `continue: true`, so the turn goes on: `continue: false` ended the whole turn, with no reply and
+   * nothing re-sent (craft-agents-oss#1102). After a successful activation the turn restarts with the
+   * source's tools, as for source_test: the drain fires `source_activated` once the refused call's
+   * result is in, and the host re-sends the request.
+   */
+  private async answerInactiveSourceCall(sourceSlug: string, sourceExists: boolean) {
+    if (!sourceExists) {
+      return blockWithReason(`Source "${sourceSlug}" could not be connected. It may need re-authentication, or the server may be unreachable. Check the source in the sidebar for details.`);
+    }
+    if (!this.onSourceActivationRequest) {
+      return blockWithReason(`Source "${sourceSlug}" is available but not enabled for this session. Please enable it in the sources panel.`);
+    }
+    this.onDebug?.(`Source "${sourceSlug}" not active, attempting auto-enable...`);
+    try {
+      if (!await this.onSourceActivationRequest(sourceSlug)) {
+        return blockWithReason(`Source "${sourceSlug}" could not be activated. It may require authentication. Please check the source status and authenticate if needed.`);
+      }
+    } catch (error) {
+      return blockWithReason(`Failed to activate source "${sourceSlug}": ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+    const userMessage = this.getCurrentTurnUserMessage();
+    if (!userMessage) {
+      this.onDebug?.(`Source "${sourceSlug}" auto-enabled; no request to re-send, its tools arrive next turn`);
+      return blockWithReason(`Source "${sourceSlug}" has been activated. Its tools are available from the next turn.`);
+    }
+    this.onDebug?.(`Source "${sourceSlug}" auto-enabled, restarting the turn with its tools`);
+    this.setPendingSourceActivationRestart({ sourceSlug, userMessage });
+    return blockWithReason(`Source "${sourceSlug}" has been activated. This request restarts with its tools in a moment; do not try other tool names meanwhile.`);
+  }
+
+  /**
+   * End the turn after a source activation; the host re-sends the request as a new turn, which gets
+   * the source's tools. With keep-alive the turn is stopped like a user Stop (nothing to do when it
+   * already ended), so the query and its background agents live on and that turn sets the new servers
+   * on it (syncPersistentMcpServers); a per-turn query is aborted and the next one starts with them.
+   */
+  private endTurnForSourceActivation(): void {
+    if (this.keepBackgroundTasksAlive && this.persistentInput) {
+      this.stopTurn(AbortReason.SourceActivated);
+      return;
+    }
+    this.forceAbort(AbortReason.SourceActivated);
   }
 
   /**
@@ -3218,14 +3471,19 @@ This is a branched conversation. All prior messages in this conversation are par
     if (!this.config.miniModel) {
       throw new Error('ClaudeAgent.runMiniCompletion: config.miniModel is required');
     }
+    const authFailure = await this.recheckAuthFailure();
+    if (authFailure) throw new Error(authFailure.warning);
     const model = this.config.miniModel;
 
     const options = {
-      ...getDefaultOptions(this.config.envOverrides),
+      ...getTextCompletionOptions(this.config.envOverrides, this.connectionEnv ?? undefined),
       model,
       maxTurns: 1,
       systemPrompt: 'Reply with ONLY the requested text. No explanation.', // Minimal - no Claude Code preset
-      thinking: { type: 'disabled' as const },
+      // The mini model can be adaptive-only (Haiku 5.5): those reject `disabled`.
+      ...(isAdaptiveThinkingAlwaysOnModel(model)
+        ? { thinking: { type: 'adaptive' as const }, effort: 'low' as const }
+        : { thinking: { type: 'disabled' as const } }),
     };
 
     let result = '';
@@ -3348,13 +3606,16 @@ This is a branched conversation. All prior messages in this conversation are par
   // ============================================================
 
   async queryLlm(request: LLMQueryRequest): Promise<LLMQueryResult> {
+    const authFailure = await this.recheckAuthFailure();
+    if (authFailure) throw new Error(authFailure.warning);
     const model = request.model ?? this.config.miniModel ?? getDefaultSummarizationModel();
 
     const options = {
-      ...getDefaultOptions(this.config.envOverrides),
+      ...getTextCompletionOptions(this.config.envOverrides, this.connectionEnv ?? undefined),
       model,
       // Reasoning-model outputs (Opus extended thinking) can span multiple SDK-counted
-      // turns even with no tools exposed. Tool surface here is empty, so no tool-use loop risk.
+      // turns even with no tools exposed. Tool surface here is empty (only the SDK's own
+      // StructuredOutput tool when outputFormat is set), so no tool-use loop risk.
       maxTurns: 10,
       systemPrompt: request.systemPrompt ?? 'Reply with ONLY the requested text. No explanation.',
       ...(request.maxTokens ? { maxTokens: request.maxTokens } : {}),

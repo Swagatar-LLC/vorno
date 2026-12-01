@@ -149,6 +149,7 @@ export type {
   ApiTestResult,
   // Session self-management types
   SessionInfo,
+  SessionTaskInfo,
   SessionListItem,
   ListSessionsOptions,
   ListSessionsResult,
@@ -158,6 +159,8 @@ export type {
   ResolvedStatusResult,
   CreateTaskInput,
   CreateTaskResult,
+  ProjectMemoryAppendInput,
+  ProjectMemoryAppendResult,
   // Pages types
   PagesToolCallbacks,
   PageToolRefreshSpec,
@@ -169,6 +172,14 @@ export type {
   PageDataToolPatch,
   PageDataWriteSummary,
   DeletePageToolResult,
+  // MCP source resources & prompts types
+  McpSourceToolCallbacks,
+  McpSourceResource,
+  McpSourceResourceTemplate,
+  McpSourceResourceList,
+  McpSourcePrompt,
+  McpSourcePromptArgument,
+  McpSourcePromptList,
   // Decision tool types
   DecisionToolCallbacks,
   DecisionToolQuestionType,
@@ -181,6 +192,14 @@ export type {
   DecisionToolUsage,
   DecisionToolError,
   DecisionToolResult,
+  // PR watcher tool types
+  PrWatchToolCallbacks,
+  PrToolMergeMethod,
+  PrToolStatus,
+  PrToolStatusResult,
+  PrBindToolResult,
+  PrUnbindToolResult,
+  PrAutoMergeToolResult,
 } from './context.ts';
 
 export { createNodeFileSystem } from './context.ts';
@@ -204,6 +223,11 @@ export {
   handleMicrosoftOAuthTrigger,
   // Credential Prompt
   handleCredentialPrompt,
+  // MCP source resources & prompts
+  handleSourceListResources,
+  handleSourceReadResource,
+  handleSourceListPrompts,
+  handleSourceGetPrompt,
   // Update Preferences
   handleUpdatePreferences,
   // Transform Data
@@ -236,6 +260,10 @@ export type {
   SlackOAuthTriggerArgs,
   MicrosoftOAuthTriggerArgs,
   CredentialPromptArgs,
+  SourceListResourcesArgs,
+  SourceReadResourceArgs,
+  SourceListPromptsArgs,
+  SourceGetPromptArgs,
   UpdatePreferencesArgs,
   TransformDataArgs,
   ScriptSandboxArgs,
@@ -260,7 +288,13 @@ export {
   SourceTestSchema,
   SourceOAuthTriggerSchema,
   CredentialPromptSchema,
+  // MCP source resources & prompts schemas
+  SourceListResourcesSchema,
+  SourceReadResourceSchema,
+  SourceListPromptsSchema,
+  SourceGetPromptSchema,
   CallLlmSchema,
+  SpawnSessionSchema,
   DecideSchema,
   UpdatePreferencesSchema,
   TransformDataSchema,
@@ -287,6 +321,8 @@ export {
   SESSION_SAFE_ALLOWED_TOOL_NAMES,
   SESSION_SAFE_BLOCKED_TOOL_NAMES,
   SESSION_TOOL_REGISTRY,
+  CODING_PROFILE_TOOLS,
+  CODING_ONLY_TOOLS,
   // Filtered helper views
   getSessionToolDefs,
   getSessionToolNames,
@@ -310,6 +346,7 @@ export type {
   JsonSchemaToolDef,
   SessionToolFilterOptions,
   SessionToolNameOptions,
+  AgentProfile,
 } from './tool-defs.ts';
 
 // Script runtime resolution + path containment (also used by the shared

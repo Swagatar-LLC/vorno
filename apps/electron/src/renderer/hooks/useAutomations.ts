@@ -13,14 +13,15 @@ import { useState, useCallback, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSetAtom } from 'jotai'
 import { toast } from 'sonner'
-import { automationsAtom } from '@/atoms/automations'
-import { parseAutomationsConfig, type AutomationListItem, type TestResult, type ExecutionEntry } from '@/components/automations/types'
+import { automationsAtom, automationLoadIssuesAtom } from '@/atoms/automations'
+import { parseAutomationsConfig, getUnattachedLoadIssues, type AutomationListItem, type TestResult, type ExecutionEntry } from '@/components/automations/types'
 import { toExecutionEntries } from '@/lib/automation-history'
 
-async function loadAutomationsFromServer(workspaceId: string): Promise<AutomationListItem[]> {
+async function loadAutomationsFromServer(workspaceId: string): Promise<{ items: AutomationListItem[]; fileIssues: string[] }> {
   const json = await window.electronAPI.getAutomations(workspaceId)
-  if (!json) return [] // No automations configured yet
-  return parseAutomationsConfig(json)
+  if (!json) return { items: [], fileIssues: [] } // No automations configured yet
+  const items = parseAutomationsConfig(json)
+  return { items, fileIssues: getUnattachedLoadIssues(json, items) }
 }
 
 export interface UseAutomationsResult {
@@ -55,10 +56,11 @@ export function useAutomations(
   // Load automations from server and hydrate lastExecutedAt from history in one step.
   // This avoids the race where a config reload wipes timestamps before the
   // history effect can re-merge them.
+  const setLoadIssues = useSetAtom(automationLoadIssuesAtom)
   const loadAndHydrate = useCallback(async () => {
     if (!activeWorkspaceId) return
     try {
-      const items = await loadAutomationsFromServer(activeWorkspaceId)
+      const { items, fileIssues } = await loadAutomationsFromServer(activeWorkspaceId)
       try {
         const map = await window.electronAPI.getAutomationLastExecuted(activeWorkspaceId)
         for (const item of items) {
@@ -66,10 +68,12 @@ export function useAutomations(
         }
       } catch { /* history unavailable — timestamps stay undefined */ }
       setAutomations(items)
+      setLoadIssues(fileIssues)
     } catch {
       setAutomations([])
+      setLoadIssues([])
     }
-  }, [activeWorkspaceId])
+  }, [activeWorkspaceId, setLoadIssues])
 
   // Initial load
   useEffect(() => {

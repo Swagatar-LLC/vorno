@@ -62,6 +62,18 @@ export interface RawHistoryEntry {
     error?: string
     responseBody?: string
   }
+  /** Upstream v0.16.2: a script action's recorded run. */
+  script?: {
+    script: string
+    exitCode: number | null
+    durationMs: number
+    page?: string
+    timedOut?: boolean
+    blocked?: boolean
+    /** True when skipped because the previous run of the same script was still going. */
+    skipped?: boolean
+    error?: string
+  }
 }
 
 /** Human-readable cause for each diagnostic reason the loader can write. */
@@ -156,8 +168,8 @@ export function toExecutionEntries(
         // `blocked` (not `error`) — nothing was attempted and nothing failed;
         // the rule is structurally unable to run. Rendered with the warning
         // treatment rather than the failure one.
-        status: e.skipped ? ('skipped' as const) : isDiagnostic || isSkip ? ('blocked' as const) : e.ok ? ('success' as const) : ('error' as const),
-        duration: e.webhook?.durationMs ?? 0,
+        status: e.skipped || e.script?.skipped ? ('skipped' as const) : isDiagnostic || isSkip ? ('blocked' as const) : e.ok ? ('success' as const) : ('error' as const),
+        duration: e.webhook?.durationMs ?? e.script?.durationMs ?? 0,
         timestamp: e.ts,
         // Session-action records nest it; without this the timeline row for a
         // session mutation has no session to deep-link to.
@@ -173,9 +185,11 @@ export function toExecutionEntries(
                 ? describeSessionAction(e.sessionAction)
                 : e.webhook
                   ? `Webhook ${e.webhook.method} ${e.webhook.url}${e.webhook.attempts && e.webhook.attempts > 1 ? ` (${e.webhook.attempts} attempts)` : ''}`
-                  : e.prompt ?? ''
+                  : e.script
+                    ? `Script ${e.script.script}${e.script.exitCode !== null && e.script.exitCode !== 0 ? ` (exit ${e.script.exitCode})` : ''}`
+                    : e.prompt ?? ''
             }`,
-        error: isDiagnostic || isSkip ? undefined : (e.webhook?.error ?? e.error),
+        error: isDiagnostic || isSkip ? undefined : (e.webhook?.error ?? e.script?.error ?? e.error),
         webhookDetails: e.webhook
           ? {
               method: e.webhook.method,

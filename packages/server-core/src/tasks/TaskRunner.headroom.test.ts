@@ -115,6 +115,9 @@ class MockHost implements ConductorSessionHost {
       this.listeners.delete(listener);
     };
   }
+  getSessionParentId(_sessionId: string): string | undefined {
+    return undefined;
+  }
   getSessionFinalText(sessionId: string): string | undefined {
     return this.finalTextById.get(sessionId);
   }

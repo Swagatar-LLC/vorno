@@ -8,6 +8,7 @@
 import type { SessionToolContext } from '../context.ts';
 import type {
   ToolResult,
+  SourceConfig,
   McpOAuthAuthRequest,
   GoogleOAuthAuthRequest,
   SlackOAuthAuthRequest,
@@ -16,9 +17,50 @@ import type {
   SlackService,
   MicrosoftService,
 } from '../types.ts';
+import { MICROSOFT_SERVICES } from '../types.ts';
 import { successResponse, errorResponse } from '../response.ts';
 import { generateRequestId } from '../source-helpers.ts';
 import { basename } from 'node:path';
+
+/** How a Microsoft source chooses its scopes (MICROSOFT_SCOPES_RULE in @craft-agent/shared). */
+const MICROSOFT_SCOPES_RULE = `Set microsoftService (${new Intl.ListFormat('en', { type: 'disjunction' })
+  .format(MICROSOFT_SERVICES.map(service => `'${service}'`))}) or microsoftScopes in api config.`;
+
+function isMicrosoftService(value: string | undefined): value is MicrosoftService {
+  return value !== undefined && (MICROSOFT_SERVICES as readonly string[]).includes(value);
+}
+
+/** The LoadedSource shape the credential manager needs for a source config. */
+function toLoadedSource(ctx: SessionToolContext, config: SourceConfig) {
+  return {
+    config,
+    guide: null,
+    folderPath: '',
+    workspaceRootPath: ctx.workspacePath,
+    workspaceId: basename(ctx.workspacePath) || '',
+  };
+}
+
+/**
+ * For an authenticated source, report a usable token without asking the user to sign in:
+ * the stored token if it is still valid, else a refreshed one. Returns null when only a
+ * new sign-in will do.
+ */
+async function reuseOrRefreshToken(ctx: SessionToolContext, config: SourceConfig): Promise<ToolResult | null> {
+  if (!config.isAuthenticated || !ctx.credentialManager) return null;
+  const loadedSource = toLoadedSource(ctx, config);
+  if (await ctx.credentialManager.getToken(loadedSource)) {
+    return successResponse(`Source '${config.slug}' is already authenticated.`);
+  }
+  if (await ctx.credentialManager.refresh(loadedSource)) {
+    return successResponse(refreshedMessage(config.slug));
+  }
+  return null;
+}
+
+function refreshedMessage(sourceSlug: string): string {
+  return `Token for source '${sourceSlug}' has been refreshed successfully. The source is ready — proceed with using its tools directly.`;
+}
 
 // ============================================================
 // MCP OAuth Trigger
@@ -58,20 +100,9 @@ export async function handleSourceOAuthTrigger(
   // If connectionStatus is 'needs_auth' or isAuthenticated is false,
   // skip refresh and go straight to browser authorization flow.
   if (source.isAuthenticated && ctx.credentialManager) {
-    const workspaceId = basename(ctx.workspacePath) || '';
-    const loadedSource = {
-      config: source,
-      guide: null,
-      folderPath: '',
-      workspaceRootPath: ctx.workspacePath,
-      workspaceId,
-    };
-
-    const refreshedToken = await ctx.credentialManager.refresh(loadedSource);
+    const refreshedToken = await ctx.credentialManager.refresh(toLoadedSource(ctx, source));
     if (refreshedToken) {
-      return successResponse(
-        `Token for source '${sourceSlug}' has been refreshed successfully. The source is ready — proceed with using its tools directly.`
-      );
+      return successResponse(refreshedMessage(sourceSlug));
     }
   }
 
@@ -155,22 +186,9 @@ export GOOGLE_OAUTH_CLIENT_SECRET="YOUR_CLIENT_SECRET"
     }
   }
 
-  // Check if already authenticated (with valid token)
-  if (source.isAuthenticated && ctx.credentialManager) {
-    // Create LoadedSource for credential check
-    const workspaceId = basename(ctx.workspacePath) || '';
-    const loadedSource = {
-      config: source,
-      guide: null,
-      folderPath: '',
-      workspaceRootPath: ctx.workspacePath,
-      workspaceId,
-    };
-    const hasValidToken = await ctx.credentialManager.getToken(loadedSource);
-    if (hasValidToken) {
-      return successResponse(`Source '${sourceSlug}' is already authenticated.`);
-    }
-  }
+  // A valid or refreshable token needs no sign-in card
+  const ready = await reuseOrRefreshToken(ctx, source);
+  if (ready) return ready;
 
   // Determine service from config
   let service: GoogleService | undefined;
@@ -243,21 +261,9 @@ export async function handleSlackOAuthTrigger(
     );
   }
 
-  // Check if already authenticated (with valid token)
-  if (source.isAuthenticated && ctx.credentialManager) {
-    const workspaceId = basename(ctx.workspacePath) || '';
-    const loadedSource = {
-      config: source,
-      guide: null,
-      folderPath: '',
-      workspaceRootPath: ctx.workspacePath,
-      workspaceId,
-    };
-    const hasValidToken = await ctx.credentialManager.getToken(loadedSource);
-    if (hasValidToken) {
-      return successResponse(`Source '${sourceSlug}' is already authenticated.`);
-    }
-  }
+  // A valid or refreshable token needs no sign-in card
+  const ready = await reuseOrRefreshToken(ctx, source);
+  if (ready) return ready;
 
   // Determine service from config
   let service: SlackService | undefined;
@@ -321,35 +327,43 @@ export async function handleMicrosoftOAuthTrigger(
     );
   }
 
-  // Check if already authenticated (with valid token)
-  if (source.isAuthenticated && ctx.credentialManager) {
-    const workspaceId = basename(ctx.workspacePath) || '';
-    const loadedSource = {
-      config: source,
-      guide: null,
-      folderPath: '',
-      workspaceRootPath: ctx.workspacePath,
-      workspaceId,
-    };
-    const hasValidToken = await ctx.credentialManager.getToken(loadedSource);
-    if (hasValidToken) {
-      return successResponse(`Source '${sourceSlug}' is already authenticated.`);
-    }
-  }
-
-  // Determine service from config
-  let service: MicrosoftService | undefined;
-  if (source.api?.microsoftService) {
-    service = source.api.microsoftService;
-  } else if (ctx.inferMicrosoftService) {
-    service = ctx.inferMicrosoftService(source.api?.baseUrl);
-  }
-
-  // Require explicit service configuration if it can't be inferred
-  if (!service) {
+  // Without the built-in app (builds without MICROSOFT_OAUTH_CLIENT_ID), the source needs its own
+  if (ctx.isMicrosoftOAuthConfigured && !ctx.isMicrosoftOAuthConfigured(source.api?.microsoftOAuthClientId)) {
     return errorResponse(
-      `Cannot determine Microsoft service for source '${sourceSlug}'. Set microsoftService ('outlook', 'microsoft-calendar', 'onedrive', 'teams', or 'sharepoint') in api config.`
+      `Microsoft OAuth is not configured for source '${sourceSlug}': this build has no built-in Microsoft app.
+
+Register your own app in the Microsoft Entra admin center (App registrations → New registration):
+- Platform "Mobile and desktop applications" with the redirect URIs https://thecraftagents.com/auth/callback and http://localhost/callback
+- No client secret
+
+Then add its IDs to the source's config.json:
+\`\`\`json
+{
+  "api": {
+    "microsoftOAuthClientId": "YOUR_APPLICATION_CLIENT_ID",
+    "microsoftTenantId": "YOUR_TENANT_ID"
+  }
+}
+\`\`\`
+\`microsoftTenantId\` is needed only when the app accepts accounts of a single organization; without it the sign-in uses "common".`
     );
+  }
+
+  // A valid or refreshable token needs no sign-in card
+  const ready = await reuseOrRefreshToken(ctx, source);
+  if (ready) return ready;
+
+  // What the sign-in asks for (credential manager prepareOAuth): the source's microsoftScopes,
+  // else the scopes of its service, explicit or inferred from the base URL. config.json is not
+  // validated on load, so a service that doesn't exist (e.g. 'calendar') is refused here, where
+  // the agent can still fix the config, rather than when the sign-in starts.
+  const hasScopes = Boolean(source.api?.microsoftScopes?.length);
+  const service: string | undefined = source.api?.microsoftService || ctx.inferMicrosoftService?.(source.api?.baseUrl);
+  if (!hasScopes && !service) {
+    return errorResponse(`Cannot determine Microsoft service for source '${sourceSlug}'. ${MICROSOFT_SCOPES_RULE}`);
+  }
+  if (!hasScopes && !isMicrosoftService(service)) {
+    return errorResponse(`Unknown microsoftService '${service}' for source '${sourceSlug}'. ${MICROSOFT_SCOPES_RULE}`);
   }
 
   // Build auth request
@@ -359,7 +373,7 @@ export async function handleMicrosoftOAuthTrigger(
     sessionId: ctx.sessionId,
     sourceSlug,
     sourceName: source.name,
-    service,
+    service: isMicrosoftService(service) ? service : undefined,
   };
 
   // Trigger auth request

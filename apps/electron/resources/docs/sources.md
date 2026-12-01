@@ -10,9 +10,17 @@ This guide explains how to configure sources (MCP servers, APIs, local filesyste
 
 When a user wants to add a new source, follow this conversational setup process to create a tailored, well-documented integration.
 
-### 0. Check for a Specialized Source Guide (REQUIRED FIRST STEP)
+### 0. Check for Existing Setup Instructions (REQUIRED FIRST STEP)
 
-**Before doing anything else**, check for a service-specific guide in the [`sources/`](./sources/) directory next to this file. Read the [index](./sources/README.md), or list the directory.
+**Before researching or configuring anything**, look for instructions that already cover this service, in this order.
+
+**a) A matching skill.** Skills hold setup instructions for a team's own services and conventions, and they take precedence over this generic workflow.
+1. Run `vorno-cli skill list`: it lists workspace, global and project skills with their descriptions. Without the CLI, read the `description` in the frontmatter of each `SKILL.md` under `{workspace}/skills/`, `~/.agents/skills/` and the project's `.agents/skills/`.
+2. If a skill's description covers setting up this service or source, read its `SKILL.md` and follow it. Where it differs from the steps below, the skill wins.
+3. A skill doesn't replace the checks that keep a source safe: still trigger the right auth flow, write the Explore mode `permissions.json` (step 4) and run `source_test` (step 6).
+4. If no skill matches, continue; there is no need to mention the check to the user.
+
+**b) A specialized source guide.** Check the bundled [`sources/`](./sources/) directory next to this file for a service-specific guide. Read the [index](./sources/README.md), or list the directory.
 
 **Available guides:** [GitHub](./sources/github.md), [Linear](./sources/linear.md), [Slack](./sources/slack.md), [Craft](./sources/craft.md), [Gmail](./sources/gmail.md), [Google Calendar](./sources/google-calendar.md), [Google Drive](./sources/google-drive.md), [Google Docs](./sources/google-docs.md), [Google Sheets](./sources/google-sheets.md), [Outlook](./sources/outlook.md), [Microsoft Calendar](./sources/microsoft-calendar.md), [Teams](./sources/teams.md), [SharePoint](./sources/sharepoint.md), [Filesystem](./sources/filesystem.md), [Brave Search](./sources/brave-search.md), [Memory](./sources/memory.md)
 
@@ -326,6 +334,10 @@ Model Context Protocol servers provide tools via HTTP/SSE.
 
 After creating, use `source_oauth_trigger` to authenticate.
 
+If the server only accepts loopback redirect URIs (client registration fails with an error like "only HTTP loopback callbacks"), add `"oauthRelay": false` to the `mcp` block. This skips the hosted OAuth relay and uses the local callback URL directly. Default (unset) uses the relay.
+
+If the server grants narrower default scopes than you need (e.g. read-only), list them in the `mcp` block: `"scopes": ["app:read", "app:write"]`. They are sent as the `scope` parameter on authorization; re-authenticate after adding them. Default (unset) sends no `scope`.
+
 **Bearer token authentication:**
 ```json
 {
@@ -400,6 +412,15 @@ With environment variables:
   }
 }
 ```
+
+**Resources and prompts:**
+
+Besides tools, an MCP server can publish *resources* (documents such as usage guides, schemas or files, addressed by URI) and *prompts* (reusable instructions or playbooks with arguments). They are not tools; read them with session tools:
+
+- `source_list_resources` / `source_read_resource`: list a source's resources and resource templates, read one by URI
+- `source_list_prompts` / `source_get_prompt`: list its prompts, get one with its arguments filled in
+
+`<sources>` notes once per session when a connected source offers either, and shows the server's own instructions if it sent any. If those instructions or the source's `guide.md` point at a guide resource, read it before using the source's tools. When writing `guide.md` for such a source, name the resource URIs worth reading.
 
 ### API Sources
 
@@ -851,6 +872,17 @@ Uses OAuth via `source_google_oauth_trigger`. → [google.md](./sources/google.m
 Provider: `microsoft`, Type: `api`, Base URL: `https://graph.microsoft.com/v1.0/`
 **Requires the `MICROSOFT_OAUTH_CLIENT_ID` environment variable** — there is no config field for it. → [microsoft.md](./sources/microsoft.md)
 
+### Outlook, Calendar, OneDrive, Teams, SharePoint (Microsoft)
+Provider: `microsoft`, Type: `api`, base URL `https://graph.microsoft.com/v1.0/`.
+Set `microsoftService` (`outlook`, `microsoft-calendar`, `onedrive`, `teams`, `sharepoint`) or `microsoftScopes` (Microsoft Graph scopes). Teams and SharePoint need a work or school account.
+Signs in with the built-in Microsoft app; no credentials needed. Uses OAuth via `source_microsoft_oauth_trigger`.
+
+To use the user's own app registration instead (their organization requires it, or the build has no built-in app), add:
+- `microsoftOAuthClientId`: the app's Application (client) ID
+- `microsoftTenantId`: the Directory (tenant) ID or a domain. Needed for a single-tenant app; otherwise leave it out (the sign-in uses `common`).
+
+The app must have the redirect URIs `https://thecraftagents.com/auth/callback` and `http://localhost/callback` under **Mobile and desktop applications** (not Web), and no client secret. Changing `microsoftOAuthClientId` signs the source out; trigger the sign-in again. Setup guide: https://thecraftagents.com/docs/source-guides/microsoft-oauth-setup
+
 ### Linear
 Provider: `linear`, Type: `mcp`
 URL: `https://mcp.linear.app/mcp` (include the `/mcp` path; `/sse` is deprecated), OAuth auth.
@@ -886,11 +918,12 @@ Set `MEMORY_FILE_PATH` or the graph lives in the npx cache. → [memory.md](./so
 
 **Always follow the conversational setup process** (see above). The key steps:
 
-1. **Ask before creating**: Understand user intent, scope, and common tasks
-2. **Choose the right path**: Confirm if this should be a source or a browser-first one-off workflow
-3. **Research before configuring**: Use WebSearch/WebFetch and browser tools as needed
-4. **Tailor guide.md to context**: Include specific projects/teams the user mentioned
-5. **Test before declaring done**: Validate config, trigger auth, verify connection
+1. **Follow a matching skill first**: If `craft-agent skill list` shows a skill that covers this service, read its `SKILL.md` and follow it
+2. **Ask before creating**: Understand user intent, scope, and common tasks
+3. **Choose the right path**: Confirm if this should be a source or a browser-first one-off workflow
+4. **Research before configuring**: Use WebSearch/WebFetch and browser tools as needed
+5. **Tailor guide.md to context**: Include specific projects/teams the user mentioned
+6. **Test before declaring done**: Validate config, trigger auth, verify connection
 
 Technical steps:
 

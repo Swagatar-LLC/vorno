@@ -12,6 +12,7 @@ const VALID_THINKING_LEVELS_LIST = THINKING_LEVEL_IDS.map(id => `'${id}'`).join(
 import { pushTyped, type RpcServer } from '@craft-agent/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import { setTransferableHandler } from './transfer'
+import { projectMoveDestination, projectMoveSelection, projectRestoreStates } from '../../sessions/project-move'
 
 interface ClientSessionWatchState {
   watcher: import('fs').FSWatcher
@@ -23,6 +24,9 @@ interface ClientSessionWatchState {
 const clientSessionWatches = new Map<string, ClientSessionWatchState>()
 
 const SESSION_GET_LOG_ID_LIMIT = 25
+
+/** RUN_UTILITY_COMPLETION's prompt cap: Crafty sends at most 20,000 selected characters plus its instructions. */
+const MAX_UTILITY_PROMPT_CHARS = 50_000
 
 function summarizeIds(ids: Iterable<string>, limit = SESSION_GET_LOG_ID_LIMIT) {
   const all = Array.from(ids)
@@ -110,10 +114,13 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.CREATE,
   RPC_CHANNELS.sessions.DELETE,
   RPC_CHANNELS.sessions.GET_MESSAGES,
+  RPC_CHANNELS.sessions.GET_METADATA,
+  RPC_CHANNELS.sessions.RUN_UTILITY_COMPLETION,
   RPC_CHANNELS.sessions.SEND_MESSAGE,
   RPC_CHANNELS.sessions.CANCEL,
   RPC_CHANNELS.sessions.KILL_SHELL,
-  RPC_CHANNELS.tasks.GET_OUTPUT,
+  RPC_CHANNELS.sessions.GET_BACKGROUND_TASK_OUTPUT,
+  RPC_CHANNELS.sessions.STOP_BACKGROUND_TASK,
   RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION,
   RPC_CHANNELS.sessions.RESPOND_TO_CREDENTIAL,
   RPC_CHANNELS.sessions.COMMAND,
@@ -139,7 +146,7 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
   // Waits for initialization to complete so sessions are never returned empty during startup
   server.handle(RPC_CHANNELS.sessions.GET, async (ctx) => {
     try {
-      await sessionManager.waitForInit()
+      await sessionManager.waitForSessionsLoaded()
     } catch (error) {
       log.error('GET_SESSIONS continuing after initialization failure:', error)
     }
@@ -167,7 +174,7 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
   // Get unread summary across all workspaces
   server.handle(RPC_CHANNELS.sessions.GET_UNREAD_SUMMARY, async () => {
     try {
-      await sessionManager.waitForInit()
+      await sessionManager.waitForSessionsLoaded()
     } catch (error) {
       log.error('GET_UNREAD_SUMMARY continuing after initialization failure:', error)
     }
@@ -186,14 +193,45 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     return session
   })
 
+  // One session's metadata without its messages (cheap, unlike GET_MESSAGES); null for an unknown id
+  server.handle(RPC_CHANNELS.sessions.GET_METADATA, async (_ctx, sessionId: string) => {
+    try {
+      await sessionManager.waitForSessionsLoaded()
+    } catch (error) {
+      log.error('GET_METADATA continuing after initialization failure:', error)
+    }
+    return sessionManager.getSessionSnapshot(sessionId)
+  })
+
   // Create a new session
-  server.handle(RPC_CHANNELS.sessions.CREATE, async (_ctx, workspaceId: string, options?: import('@craft-agent/shared/protocol').CreateSessionOptions) => {
+  server.handle(RPC_CHANNELS.sessions.CREATE, async (ctx, workspaceId: string, options?: import('@craft-agent/shared/protocol').CreateSessionOptions) => {
     const end = perf.start('rpc.createSession', { workspaceId })
-    // The renderer adds the session synchronously from this return value (App.tsx handleCreateSession),
-    // so suppress the broadcast to avoid a redundant hydrate round-trip.
     const session = await sessionManager.createSession(workspaceId, options, { emitCreatedEvent: false })
+    // The caller adds the session from this return value (App.tsx handleCreateSession), so it skips
+    // the announcement and its hydrate round-trip; every other client of the workspace (another
+    // window, Crafty, another device on this server) needs it to list the session.
+    sessionManager.notifySessionCreated(workspaceId, session.id, { exclude: ctx.clientId })
     end()
     return session
+  })
+
+  // One completion outside any session (Crafty's Rewrite and Translate): nothing is stored. A client
+  // can already run whole turns, so this adds no capability; the cap only keeps out runaway input.
+  server.handle(RPC_CHANNELS.sessions.RUN_UTILITY_COMPLETION, async (
+    _ctx,
+    workspaceId: string,
+    prompt: string,
+    options?: { llmConnection?: unknown; model?: unknown },
+  ) => {
+    if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('The prompt is empty.')
+    if (prompt.length > MAX_UTILITY_PROMPT_CHARS) {
+      throw new Error(`The prompt is too long (over ${MAX_UTILITY_PROMPT_CHARS} characters).`)
+    }
+    const text = (value: unknown) => (typeof value === 'string' && value ? value : undefined)
+    return sessionManager.runUtilityCompletion(workspaceId, prompt, {
+      llmConnection: text(options?.llmConnection),
+      model: text(options?.model),
+    })
   })
 
   // Delete a session
@@ -204,7 +242,8 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
   // Send a message to a session (with optional file attachments).
   //
   // Behavior:
-  //   - Awaits until the user message is persisted to disk, then returns
+  //   - Awaits until the user message is persisted to disk and admitted
+  //     (queued, steered, or its turn has started), then returns
   //     `{ accepted: true, messageId }`. This guarantees the message survives
   //     a mid-stream crash (#616).
   //   - The actual model-streaming work continues in the background; results
@@ -265,20 +304,16 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     return sessionManager.cancelProcessing(sessionId, silent)
   })
 
-  // Kill background shell
-  server.handle(RPC_CHANNELS.sessions.KILL_SHELL, async (_ctx, sessionId: string, shellId: string) => {
-    return sessionManager.killShell(sessionId, shellId)
+  // Background tasks: what one has written so far (the task chip's card), and stopping one.
+  // `sessions:killShell` is the older name of the stop channel (shells only).
+  server.handle(RPC_CHANNELS.sessions.GET_BACKGROUND_TASK_OUTPUT, async (_ctx, sessionId: string, taskId: string, kind?: 'agent' | 'shell' | 'workflow') => {
+    return sessionManager.getBackgroundTaskOutput(sessionId, taskId, kind)
   })
-
-  // Get background task output
-  server.handle(RPC_CHANNELS.tasks.GET_OUTPUT, async (_ctx, taskId: string) => {
-    try {
-      const output = await sessionManager.getTaskOutput(taskId)
-      return output
-    } catch (err) {
-      log.error('Failed to get task output:', err)
-      throw err
-    }
+  server.handle(RPC_CHANNELS.sessions.STOP_BACKGROUND_TASK, async (_ctx, sessionId: string, taskId: string) => {
+    return sessionManager.stopBackgroundTask(sessionId, taskId)
+  })
+  server.handle(RPC_CHANNELS.sessions.KILL_SHELL, async (_ctx, sessionId: string, shellId: string) => {
+    return sessionManager.stopBackgroundTask(sessionId, shellId)
   })
 
   // Respond to a permission request (bash command approval)
@@ -343,14 +378,26 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.setSessionThinkingLevel(sessionId, command.level)
       case 'setFastMode':
         return sessionManager.setSessionFastMode(sessionId, command.enabled)
+      case 'setCodingMode':
+        if (typeof command.enabled !== 'boolean') {
+          throw new Error(`Invalid coding mode value: ${String(command.enabled)}. Expected a boolean`)
+        }
+        return sessionManager.setSessionCodingMode(sessionId, command.enabled)
+      case 'continueInNewSession':
+        return sessionManager.continueSessionInNewSession(sessionId, command.codingMode === true)
       case 'updateWorkingDirectory':
         return sessionManager.updateWorkingDirectory(sessionId, command.dir)
       case 'setSources':
         return sessionManager.setSessionSources(sessionId, command.sourceSlugs)
       case 'setLabels':
         return sessionManager.setSessionLabels(sessionId, command.labels)
-      case 'setProjectId':
-        return sessionManager.setSessionProjectId(sessionId, command.projectId)
+      case 'setProjectId': {
+        // Checked here: the wire can carry anything (a string was once spread into characters)
+        const [, ...additionalSessionIds] = projectMoveSelection(sessionId, command.additionalSessionIds)
+        return sessionManager.setSessionProjectId(sessionId, projectMoveDestination(command.projectId), additionalSessionIds)
+      }
+      case 'restoreProjectIds':
+        return sessionManager.restoreSessionProjects(sessionId, projectRestoreStates(command.sessions))
       case 'setKanbanColumn':
         return sessionManager.setKanbanColumn(sessionId, command.column)
       case 'showInFinder': {
@@ -374,10 +421,10 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
       case 'refreshTitle':
         log.info(`IPC: refreshTitle received for session ${sessionId}`)
         return sessionManager.refreshTitle(sessionId)
-      // Connection selection (locked after first message)
+      // Connection selection, including an explicit compatible account switch
       case 'setConnection':
         log.info(`IPC: setConnection received for session ${sessionId}, connection: ${command.connectionSlug}`)
-        return sessionManager.setSessionConnection(sessionId, command.connectionSlug)
+        return sessionManager.setSessionConnection(sessionId, command.connectionSlug, command.switchAccount)
       // Pending plan execution (Accept & Compact flow)
       case 'setPendingPlanExecution':
         return sessionManager.setPendingPlanExecution(sessionId, command.planPath, command.draftInputSnapshot)
