@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, mock } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PRODUCT_NAME } from '@craft-agent/shared/branding'
 import type { RemoteServerConfig, Workspace } from '@craft-agent/core/types'
 import { listLabelsFlat } from '@craft-agent/shared/labels/storage'
 import { RPC_CHANNELS, type Session } from '@craft-agent/shared/protocol'
@@ -158,7 +159,7 @@ describe('remoteCraftySessions', () => {
 
   it('says a one-shot needs a newer server instead of calling a channel it lacks', async () => {
     const { calls, sessions } = fakeServer({}, [RPC_CHANNELS.sessions.GET])
-    await expect(sessions.complete('x', {})).rejects.toThrow('Rewrite and Translate need a newer version of Craft Agents on the server of “Home server”.')
+    await expect(sessions.complete('x', {})).rejects.toThrow(`Rewrite and Translate need a newer version of ${PRODUCT_NAME} on the server of “Home server”.`)
     expect(calls).toEqual([])
   })
 
