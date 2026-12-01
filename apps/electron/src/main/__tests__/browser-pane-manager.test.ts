@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { electronMockBase } from './electron-mock-base'
 import type { BrowserInstanceInfo } from '../browser-pane-manager'
 
 const createdWindows: any[] = []
@@ -177,6 +178,8 @@ function createMockWindow(opts?: { width?: number; height?: number; minWidth?: n
 }
 
 mock.module('electron', () => ({
+  // Complete base first: bun module mocks are process-wide (see electron-mock-base.ts).
+  ...electronMockBase(),
   app: {
     getPath: mock((name: string) => name === 'downloads' ? '/tmp/mock-downloads' : `/tmp/mock-${name}`),
   },

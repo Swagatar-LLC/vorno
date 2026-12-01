@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { electronMockBase } from '../../__tests__/electron-mock-base'
 import type { RpcServer } from '@craft-agent/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 
 const registeredChannels: string[] = []
 
 mock.module('electron', () => ({
+  // Complete base first: bun module mocks are process-wide (see electron-mock-base.ts).
+  ...electronMockBase(),
   ipcMain: {
     handle: () => {},
     on: () => {},
