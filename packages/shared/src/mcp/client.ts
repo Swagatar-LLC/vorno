@@ -171,10 +171,14 @@ export class CraftMcpClient {
     return result;
   }
 
+  /**
+   * Close the transport even when the handshake has not finished: a stdio
+   * transport spawns its process before `connect()` resolves, so gating on
+   * `connected` would leave a worker behind when a caller gives up mid-handshake
+   * (issue #195). Closing an unstarted transport is a no-op.
+   */
   async close(): Promise<void> {
-    if (this.connected) {
-      await this.client.close();
-      this.connected = false;
-    }
+    this.connected = false;
+    await this.client.close();
   }
 }
