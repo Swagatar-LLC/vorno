@@ -1257,6 +1257,7 @@ ${formattedMessages}
     // has skill paths stripped but otherwise matches what the user typed — exactly
     // what we want to resend when an activation forces a turn restart.
     this.setCurrentTurnUserMessage(cleanMessage);
+    if (options?.sessionContext) options.onSessionContextDelivered?.();
     try {
       yield* this.chatImpl(effectiveMessage, attachments, options);
     } finally {

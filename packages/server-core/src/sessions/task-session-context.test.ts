@@ -44,8 +44,10 @@ describe('task session context', () => {
       getModel: () => 'claude-sonnet-4-6',
       setAllSources: () => {},
       getSessionId: () => 'sdk-session',
-      chat: async function* (message: string, _attachments?: unknown, options?: { sessionContext?: string }) {
+      chat: async function* (message: string, _attachments?: unknown, options?: { sessionContext?: string; onSessionContextDelivered?: () => void }) {
         calls.push({ message, options })
+        // As BaseAgent.chat does once the turn is handed to the model.
+        if (options?.sessionContext) options.onSessionContextDelivered?.()
         yield { type: 'complete' }
       },
     }

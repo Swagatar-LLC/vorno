@@ -313,6 +313,12 @@ export interface ChatOptions {
    */
   sessionContext?: string;
   /**
+   * Called once the turn carrying `sessionContext` passes the checks that can end it before the
+   * model (missing skills), just before it is handed to the backend. The host commits "context
+   * sent" here, so a turn that never reached the model leaves it to be sent again.
+   */
+  onSessionContextDelivered?: () => void;
+  /**
    * Transient host guidance for this turn only (an interruption notice, a
    * decision-model suggestion). The model sees it after the message; it is not
    * part of the stored message or of the resend after a source activation.

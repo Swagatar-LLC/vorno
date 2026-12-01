@@ -40,4 +40,24 @@ describe('BaseAgent.chat host context', () => {
     expect(agent.chatCalls[0]!.message).toBe('<task_context>Goal: ship it</task_context>\n\ndo the task\n\n<system-reminder>hint</system-reminder>');
     expect(capturedDuringTurn).toEqual(['do the task']);
   });
+
+  it('reports session context delivered only once the turn passes the missing-skill guard', async () => {
+    const agent = new TestAgent(createMockBackendConfig());
+    const order: string[] = [];
+    const originalChatImpl = agent['chatImpl'].bind(agent);
+    agent['chatImpl'] = async function* (message, attachments, options) {
+      order.push('chatImpl');
+      yield* originalChatImpl(message, attachments, options);
+    };
+    const options = {
+      sessionContext: '<task_context>Goal: ship it</task_context>',
+      onSessionContextDelivered: () => { order.push('delivered'); },
+    };
+
+    await drain(agent.chat('do the task [skill:no-such-skill]', undefined, options));
+    expect(order).toEqual([]);
+
+    await drain(agent.chat('do the task', undefined, options));
+    expect(order).toEqual(['delivered', 'chatImpl']);
+  });
 });

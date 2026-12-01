@@ -1253,6 +1253,8 @@ interface ManagedSession {
   turnSuggestionHint?: string | null
   /** Task context sent with the current request; an auth retry sends it again. */
   turnTaskContext?: string | null
+  /** Fingerprint of `turnTaskContext`, committed to `taskContextFingerprint` once the turn reaches the model. */
+  turnTaskContextFingerprint?: string | null
   /** Adaptive thinking's answer for the last user turn, for the next turn's `corrected`/`accepted` follow-up. */
   thinkingTrace?: DecisionResult
   /** Suggestions answer for the current request and the candidates it used, for the follow-up line. */
@@ -2404,11 +2406,14 @@ export class SessionManager implements ISessionManager {
    * again whenever the spec changes (`taskContextFingerprint`). The session has no messages until a
    * run's verification, so without it "do the task" reached an agent that had never seen the goal.
    * Subtask sessions get their prompt as their first message instead. An auth retry re-sends what
-   * the rejected attempt carried. `null` = nothing to send.
+   * the rejected attempt carried. `null` = nothing to send. Taking it does not mark it sent:
+   * `commitTaskSessionContext` does, once the agent hands the turn to the model, so a turn that
+   * ends before that (a skill mention that does not resolve) leaves it for the next turn.
    */
   private takeTaskSessionContext(managed: ManagedSession, authRetry?: boolean): string | null {
     if (authRetry) return managed.turnTaskContext ?? null
     managed.turnTaskContext = null
+    managed.turnTaskContextFingerprint = null
     if (!managed.taskSlug || managed.parentSessionId) return null
     const workspaceRoot = managed.workspace.rootPath
     let spec: TaskSpec | undefined
@@ -2421,11 +2426,18 @@ export class SessionManager implements ISessionManager {
     const context = buildTaskSessionContext(spec, taskYamlPath(workspaceRoot, managed.taskSlug))
     const fingerprint = createHash('sha256').update(context).digest('hex').slice(0, 16)
     if (managed.taskContextFingerprint === fingerprint) return null
-    managed.taskContextFingerprint = fingerprint
     managed.turnTaskContext = context
-    this.persistSession(managed)
+    managed.turnTaskContextFingerprint = fingerprint
     sessionLog.info(`[task-context] Sending task "${managed.taskSlug}" with this turn of session ${managed.id}`)
     return context
+  }
+
+  /** The turn carrying the task context reached the model: do not send that context again. */
+  private commitTaskSessionContext(managed: ManagedSession): void {
+    const fingerprint = managed.turnTaskContextFingerprint
+    if (!fingerprint || managed.taskContextFingerprint === fingerprint) return
+    managed.taskContextFingerprint = fingerprint
+    this.persistSession(managed)
   }
 
   /**
@@ -9727,7 +9739,7 @@ export class SessionManager implements ISessionManager {
       const sessionContext = isCompactCommand ? null : this.takeTaskSessionContext(managed, _isAuthRetry)
       const chatOptions: ChatOptions = {
         ...(thinkingOverride ? { thinkingOverride } : {}),
-        ...(sessionContext ? { sessionContext } : {}),
+        ...(sessionContext ? { sessionContext, onSessionContextDelivered: () => this.commitTaskSessionContext(managed) } : {}),
         ...(turnContext.length > 0 && !isCompactCommand ? { turnContext: turnContext.join('\n\n') } : {}),
       }
 
