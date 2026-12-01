@@ -651,13 +651,18 @@ describe('a queued send crossing a process boundary', () => {
   }, 20000)
 
   it('keeps the durable marker when the replay is refused by a shutdown', async () => {
-    // At-least-once, never lost. `processNextQueuedMessage` claims the admission
-    // synchronously and only then gives the message up, so a quit landing in the
-    // gap waits for the send — and the send refuses with the marker still true,
-    // which is what makes the message come back on the next launch.
+    // At-least-once, never lost. Since v0.16.2 (A1 D2) the replay takes its
+    // shutdown admission INSIDE the per-session slot, in the same tick as its
+    // `shuttingDown` re-check and before the runtime queue gives the message
+    // up. A quit that lands before the slot body runs is therefore seen by
+    // that check: the replay declines, nothing leaves the queue, no turn
+    // starts and no error reaches the user, and the durable marker brings the
+    // message back on the next launch.
     const sessionId = 'sess_replay_refused'
     const sm = new SessionManager()
     const managed = seed(sm, sessionId)
+    const events: Array<{ type?: string }> = []
+    ;(sm as unknown as { sendEvent(e: unknown): void }).sendEvent = (e: unknown) => { events.push(e as { type?: string }) }
     const turns = sm as unknown as { setProcessing(m: unknown, p: boolean, f?: unknown): void }
     turns.setProcessing(managed, true)
     await sm.sendMessage(sessionId, 'queued then refused', undefined, undefined, {
@@ -666,16 +671,20 @@ describe('a queued send crossing a process boundary', () => {
     turns.setProcessing(managed, false, 'no-tail')
     expect((managed.messageQueue as unknown[]).length).toBe(1)
 
-    // The replay is handed off, then the quit lands in the gap before it runs.
+    // The replay is handed off, then the quit lands before its slot body runs.
     ;(sm as unknown as { processNextQueuedMessage(id: string): void }).processNextQueuedMessage(sessionId)
-    // Owned SYNCHRONOUSLY, before the handoff: this is the property that makes
-    // the gap safe, and it is observable right here.
-    expect((sm as unknown as { sendAdmissions: Map<symbol, unknown> }).sendAdmissions.size).toBe(1)
+    // Not owned yet: the admission is taken inside the slot, not before the handoff.
+    expect((sm as unknown as { sendAdmissions: Map<symbol, unknown> }).sendAdmissions.size).toBe(0)
     await sm.flushAllSessions()
-    // The deferred send refuses; let that rejection unwind so the admission's
-    // `finally` has run before anything is asserted.
+    // Let the deferred replay reach its slot body and decline.
     await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setTimeout(r, 20))
     expectNoLeakedWork(sm)
+    // Declined before taking anything: the runtime queue is intact, and the
+    // user saw neither a replay failure nor a completion.
+    expect((managed.messageQueue as unknown[]).length).toBe(1)
+    expect(events.filter((e) => e.type === 'typed_error' || e.type === 'complete')).toEqual([])
 
     const onDisk = readFileSync(getSessionFilePath(root, sessionId), 'utf-8')
     const line = onDisk.trim().split('\n').slice(1).find(l => l.includes('queued then refused'))!

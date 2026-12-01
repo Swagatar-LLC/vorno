@@ -585,6 +585,18 @@ describe('tryDeliverPageCallback (real SessionManager)', () => {
       return { generation: handle.generation, receipt: flushing.then(() => handle.receipt) }
     })
 
+    // Since v0.16.2 sends to one session are ordered by upstream's admission
+    // slot: the user send waits behind the callback until the callback's turn
+    // has been claimed. Hold that turn open (no real backend in this suite) so
+    // the user send meets it running and queues behind it, which is the
+    // property: never committed alongside the accepted callback turn.
+    let releaseTurn!: () => void
+    const turnHeld = new Promise<void>((resolve) => { releaseTurn = resolve })
+    const restoreTurn = stubMethod('setUpTurnAgent', () => async () => {
+      await turnHeld
+      throw new Error('test: turn released')
+    })
+
     const callback = sm.tryDeliverPageCallback(SESSION_ID, 'from the page', { workspaceId: WORKSPACE_ID })
 
     // Wait for the real commit — the marker is set at the push, before the flush.
@@ -617,6 +629,8 @@ describe('tryDeliverPageCallback (real SessionManager)', () => {
     // Specifically THAT message queued — a length check would pass on anything
     // happening to be in the queue, including the callback's own turn.
     expect(managed.messageQueue.map((e) => e.message)).toContain('from the user')
+    releaseTurn()
+    restoreTurn()
   })
 
   it('a stale reservation owner cannot release its successor', () => {
@@ -689,6 +703,18 @@ describe('tryDeliverPageCallback (real SessionManager)', () => {
       return { generation: handle.generation, receipt: flushing.then(() => handle.receipt) }
     })
 
+    // Since v0.16.2 sends to one session are ordered by upstream's admission
+    // slot: the user send waits behind the callback until the callback's turn
+    // has been claimed. Hold that turn open (no real backend in this suite) so
+    // the user send meets it running and queues behind it, which is the
+    // property: never committed alongside the accepted callback turn.
+    let releaseTurn!: () => void
+    const turnHeld = new Promise<void>((resolve) => { releaseTurn = resolve })
+    const restoreTurn = stubMethod('setUpTurnAgent', () => async () => {
+      await turnHeld
+      throw new Error('test: turn released')
+    })
+
     const callback = sm.tryDeliverPageCallback(SESSION_ID, 'from the page', { workspaceId: WORKSPACE_ID })
     for (let i = 0; i < 50 && managed.pageCallbackTurnPendingToken === undefined; i++) {
       await new Promise((r) => setTimeout(r, 5))
@@ -706,6 +732,8 @@ describe('tryDeliverPageCallback (real SessionManager)', () => {
     // the replayed turn inject "your previous response was interrupted" in
     // front of a turn that had not started.
     expect(managed.wasInterrupted).toBeFalsy()
+    releaseTurn()
+    restoreTurn()
   })
 
   it('stands down for an announced ordinary send', async () => {
@@ -865,13 +893,13 @@ describe('tryDeliverPageCallback (real SessionManager)', () => {
    */
   it('performs no state mutation before the delivery guard on the callback path', () => {
     const source = readFileSync(join(import.meta.dir, 'SessionManager.ts'), 'utf-8')
-    // Anchored on the method that CONTAINS the guard, which is no longer
-    // `sendMessageInner`: SUV-0066 split the admitted-send body out into
-    // `runAdmittedSend`. Anchoring upstream of that split makes the slice span
-    // a whole extra method, and its `await this.runAdmittedSend(...)` then reads
-    // as a second yield on the callback path — a failure that says nothing
-    // about the property under test.
-    const sendAt = source.indexOf('  private async runAdmittedSend(')
+    // Anchored on the method that CONTAINS the guard. SUV-0066 split the
+    // admitted-send body out into `runAdmittedSend`; the v0.16.2 merge moved
+    // it on into `sendAdmittedMessage`, which runs inside upstream's
+    // per-session admission slot. Anchoring on an outer method makes the slice
+    // span the slot helpers too, and their awaits then read as yields on the
+    // callback path — a failure that says nothing about the property under test.
+    const sendAt = source.indexOf('  private async sendAdmittedMessage(')
     const guardAt = source.indexOf('const vetoed = pageCallback?.guard()')
     expect(sendAt).toBeGreaterThan(-1)
     expect(guardAt).toBeGreaterThan(sendAt)

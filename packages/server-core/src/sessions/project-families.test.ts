@@ -11,6 +11,7 @@ import {
   type StoredSession,
 } from '@craft-agent/shared/sessions'
 import { getProjectPath, saveProjectConfig } from '@craft-agent/shared/projects'
+import { USER_ORIGIN } from '@craft-agent/shared/statuses'
 import { RPC_CHANNELS, type ProjectMoveEntry, type SessionEvent } from '@craft-agent/shared/protocol'
 import { storedToMessage, type StoredMessage } from '@craft-agent/core/types'
 import type { HandlerFn, RpcServer } from '@craft-agent/server-core/transport'
@@ -246,7 +247,8 @@ describe('moving chat families between projects', () => {
       // An echo taken for an external change is kept (the move set a write guard) and applied at the turn end
       expect(chat.pendingExternalMetadata).toBeUndefined()
 
-      await sm.setSessionStatus(id, 'done')
+      // fork(PLAN-031): closing is the user's decision; an unattributed close is refused.
+      await sm.setSessionStatus(id, 'done', USER_ORIGIN)
       await sleep(WATCHER_SETTLE_MS)
       chat.isProcessing = true
       await (sm as unknown as { onProcessingStopped: (sessionId: string, reason: string) => Promise<void> })

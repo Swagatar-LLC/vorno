@@ -565,8 +565,12 @@ export function loadAutomationsConfigLenient(raw: unknown): AutomationsLenientLo
       }
 
       // fork: the action schema has a passthrough member (so dead-rule diagnostics can name
-      // unknown types), which zod therefore accepts. Skip such matchers here with the same
-      // message upstream gives for a zod union failure.
+      // unknown types), which zod therefore accepts. Report unknown types with the same
+      // message upstream gives for a zod union failure. A matcher with NO known action can
+      // never do anything and is skipped (upstream's behaviour, e.g. a leftover `command`
+      // action). A matcher that also has a known action still loads: PLAN-030 Phase 2a runs
+      // its known siblings and refuses the unknown one at dispatch with an `unknown-action`
+      // history record, which a load-time skip would silently replace.
       const rawActions: unknown[] = isPlainObject(matcher) && Array.isArray(matcher.actions) ? matcher.actions : [];
       const unknownTypeIssues = rawActions
         .map((action, actionIndex) => ({ action, actionIndex }))
@@ -575,7 +579,7 @@ export function loadAutomationsConfigLenient(raw: unknown): AutomationsLenientLo
         .map(({ actionIndex }) => ({ path: ['actions', actionIndex, 'type'] as PropertyKey[], message: 'Invalid input' }));
       if (unknownTypeIssues.length > 0) {
         issues.push({ ...ref, messages: describeMatcherSchemaIssues(matcher, unknownTypeIssues) });
-        return;
+        if (unknownTypeIssues.length === rawActions.length) return;
       }
 
       const valid = parsed.data as AutomationMatcher;
