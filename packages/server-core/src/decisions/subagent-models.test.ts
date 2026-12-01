@@ -10,6 +10,7 @@ import {
   resolveDecisionEndpoint,
   type DecisionClientResolution,
 } from '@craft-agent/shared/decisions'
+import { hashDecisionIdentifier } from '@craft-agent/shared/decisions'
 import { buildSubagentModelPicker, buildSubagentTaskRequest, chooseSubagentModelLevel, SUBAGENT_MODEL_MAX_PROMPT_CHARS } from './subagent-models'
 
 /** A provider that rates the task's `demand` at `score` with `confidence`. */
@@ -61,7 +62,8 @@ describe('subagent model decision', () => {
     await pick(0, 0.9, 'sonnet')
     await recorder.flush()
     const outcomes = (await readDecisionLog(recorder.path)).filter((line): line is Extract<typeof line, { kind: 'outcome' }> => (line as { kind?: string }).kind === 'outcome')
-    expect(outcomes.map(o => [o.action, o.changed])).toEqual([['model:sonnet', false], ['model:haiku', true]])
+    // fork: audit records store option keys as hashed identifiers (decision audit privacy).
+    expect(outcomes.map(o => [o.action, o.changed])).toEqual([[hashDecisionIdentifier('model:sonnet'), false], [hashDecisionIdentifier('model:haiku'), true]])
   })
 
   it('sends the task without free-form extras and cuts long prompts', () => {

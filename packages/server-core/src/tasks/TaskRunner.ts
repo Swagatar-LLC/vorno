@@ -497,7 +497,7 @@ class ActiveRun {
     }
     let text = interpolateRefs(node.prompt ?? '', { nodeOutputs, params: this.opts.params });
     text = text.replace(INPUTS_REF_RE, (raw, name: string) => (name in inputValues ? String(inputValues[name]) : raw));
-    const upstream = this.upstreamReplies(node);
+    const upstream = this.upstreamReplies(node, nodeOutputs);
     if (upstream) text = `${upstream}\n\n${text}`;
 
     // Failure-aware retry: prepend the prior failure so a retried session knows what went wrong
@@ -524,7 +524,11 @@ class ActiveRun {
    */
   private async contextOutputsFor(node: TaskNode): Promise<Record<string, NodeOutput>> {
     if (!this.deps.headroom) return this.outputs;
+    // Since v0.16.2 a `depends_on` step's reply also enters the prompt when the prompt does not
+    // reference it (`upstreamReplies`), so those outputs are context too and go through the same
+    // boundary. Outputs of steps that are neither referenced nor depended on are still never sent.
     const referenced = this.referencedOutputIds(node);
+    for (const depId of nodeDeps(node)) if (this.outputs[depId]) referenced.add(depId);
     if (referenced.size === 0) return this.outputs;
 
     const adapter = await this.deps.headroom;
@@ -610,7 +614,7 @@ class ActiveRun {
    * ${nodes.<id>.output} (directly or through `inputs`). Authors add the edge and write "based on
    * the exploration output"; the dependent used to start without it (found 2026-10-11).
    */
-  private upstreamReplies(node: TaskNode): string | null {
+  private upstreamReplies(node: TaskNode, nodeOutputs: Record<string, NodeOutput> = this.outputs): string | null {
     const pulledIn = new Set<string>();
     const refTexts = [node.prompt ?? '', ...Object.values(node.inputs ?? {}).map((ref) => (typeof ref === 'string' ? ref : ref.from))];
     for (const text of refTexts) {
@@ -618,7 +622,8 @@ class ActiveRun {
     }
     const sections: string[] = [];
     for (const depId of nodeDeps(node)) {
-      const reply = this.outputs[depId]?.text;
+      // The context view: compressed by Headroom when it is on (fork: SUV-0024), else the original.
+      const reply = nodeOutputs[depId]?.text;
       if (pulledIn.has(depId) || !reply?.trim()) continue;
       const dep = this.spec.nodes.find((n) => n.id === depId);
       const body = reply.length > MAX_UPSTREAM_REPLY_CHARS

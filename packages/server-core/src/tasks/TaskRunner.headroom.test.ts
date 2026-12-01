@@ -244,14 +244,42 @@ describe('Conductor × Headroom (SUV-0024)', () => {
     expect(host.promptFor('b')).toBe('B: [compressed:handle-1]');
   });
 
-  it('does not compress an output the downstream node never references', async () => {
+  it('does not compress an output the downstream node neither references nor depends on', async () => {
     rmSync(join(root, 'tasks'), { recursive: true, force: true });
     saveTaskSpec(
       root,
       specOf({
         id: 'chain',
         title: 'Unreferenced',
-        goal: 'ordering dependency only',
+        goal: 'no data edge',
+        nodes: [
+          { id: 'audit', prompt: 'Audit the code' },
+          { id: 'design', depends_on: ['audit'], prompt: 'Design using ${nodes.audit.output}' },
+          { id: 'ship', depends_on: ['design'], prompt: 'Ship from scratch' },
+        ],
+      }),
+    );
+    const adapter = new FakeHeadroomAdapter();
+    await runChain(makeRunner(adapter), 'r1');
+    host.complete('design', 'Design notes');
+    await tick();
+
+    // `ship` depends on `design` only: `audit` reached the service once (for `design`), never for `ship`.
+    expect(adapter.compressCalls.filter((c) => c.messages[0]?.content.includes('Findings')).length).toBe(1);
+    const ship = host.promptFor('ship') ?? '';
+    expect(ship).toContain('Ship from scratch');
+    expect(ship).not.toContain('[compressed:handle-1]');
+    expect(ship).not.toContain('Findings');
+  });
+
+  it('compresses a depends_on reply that the prompt pulls in implicitly (v0.16.2 upstream replies)', async () => {
+    rmSync(join(root, 'tasks'), { recursive: true, force: true });
+    saveTaskSpec(
+      root,
+      specOf({
+        id: 'chain',
+        title: 'Implicit',
+        goal: 'ordering edge carries the reply',
         nodes: [
           { id: 'audit', prompt: 'Audit the code' },
           { id: 'design', depends_on: ['audit'], prompt: 'Design from scratch' },
@@ -261,8 +289,11 @@ describe('Conductor × Headroom (SUV-0024)', () => {
     const adapter = new FakeHeadroomAdapter();
     await runChain(makeRunner(adapter), 'r1');
 
-    expect(adapter.compressCalls.length).toBe(0);
-    expect(host.promptFor('design')).toBe('Design from scratch');
+    expect(adapter.compressCalls.length).toBe(1);
+    const prompt = host.promptFor('design');
+    expect(prompt).toContain('[compressed:handle-1]');
+    expect(prompt).not.toContain('line two');
+    expect(prompt.endsWith('Design from scratch')).toBe(true);
   });
 
   describe('with Headroom disabled', () => {
