@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '@craft-agent/shared/branding'
 import type { RemoteServerConfig, Workspace } from '@craft-agent/core/types'
 import { createLabel } from '@craft-agent/shared/labels/crud'
 import { listLabels } from '@craft-agent/shared/labels/storage'
@@ -210,7 +211,7 @@ export function remoteCraftySessions(
     complete(prompt, model) {
       return call(async rpc => {
         if (!rpc.isChannelAvailable(RPC_CHANNELS.sessions.RUN_UTILITY_COMPLETION)) {
-          throw new Error(`Rewrite and Translate need a newer version of Craft Agents on the server of “${workspace.name}”.`)
+          throw new Error(`Rewrite and Translate need a newer version of ${PRODUCT_NAME} on the server of “${workspace.name}”.`)
         }
         return await rpc.invoke(RPC_CHANNELS.sessions.RUN_UTILITY_COMPLETION, remoteId, prompt, {
           llmConnection: model.llmConnection,

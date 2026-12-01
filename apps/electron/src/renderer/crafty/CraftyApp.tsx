@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '@craft-agent/shared/branding'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowUp, Camera, Check, CircleAlert, Copy, CornerDownLeft, ExternalLink, Image as ImageIcon, X } from 'lucide-react'
 import { Markdown, Spinner } from '@craft-agent/ui'
@@ -892,7 +893,7 @@ export function CraftyApp() {
                 {noAccess && invocation ? (
                   <div className="rounded-lg bg-info-tint px-2.5 py-2 text-label-sm">
                     {invocation.packaged
-                      ? 'Crafty can\'t read your selection until Craft Agents has Accessibility access.'
+                      ? `Crafty can't read your selection until ${PRODUCT_NAME} has Accessibility access.`
                       : 'Crafty can\'t read your selection until the app that started this dev build (your terminal) has Accessibility access.'}
                     <div className="mt-1.5">
                       <Button size="sm" variant="secondary" onClick={() => void openAccessibilitySettings()}>Open Accessibility settings</Button>
