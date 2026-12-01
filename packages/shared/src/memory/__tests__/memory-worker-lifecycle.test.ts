@@ -200,8 +200,13 @@ describe('issue #195: an owner retires its memory worker', () => {
   it('provider: a failed probe call closes the worker it started', async () => {
     process.env.FAKE_MEMORY_MCP_MODE = 'error-probe';
     const provider = createHeadroomMcpProvider({ workspaceRootPath: memoryWorkspace().rootPath, topK: 3 });
-    expect((await provider.describe()).state).toBe('absent');
-    await provider.dispose();
+    try {
+      expect((await provider.describe()).state).toBe('absent');
+      // Before dispose(): dispose() would also close a failed client the probe still references.
+      expect(log('failed-probe before dispose', await settleTo(0)).length).toBe(0);
+    } finally {
+      await provider.dispose();
+    }
     expect(log('failed-probe after dispose', await settleTo(0)).length).toBe(0);
   }, 30_000);
 
