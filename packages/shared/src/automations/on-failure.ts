@@ -18,10 +18,22 @@
 
 import { createLogger } from '../utils/debug.ts';
 import { parsePromptReferences } from './utils.ts';
-import { executeWithRetry } from './webhook-utils.ts';
+import { executeWithRetry, expandWebhookAction } from './webhook-utils.ts';
 import type { PromptAction, WebhookAction, PendingPrompt } from './types.ts';
 
 const log = createLogger('on-failure');
+
+/**
+ * Variables an onFailure webhook may reference: the user's CRAFT_WH_* webhook secrets only,
+ * same allowlist as buildWebhookEnv. Never the rest of process.env (connection tokens, keys).
+ */
+function buildOnFailureWebhookEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith('CRAFT_WH_') && value !== undefined) env[key] = value;
+  }
+  return env;
+}
 
 /** Context describing why onFailure fired — used as the default webhook body. */
 export interface OnFailureContext {
@@ -73,13 +85,16 @@ export async function runOnFailureActions(opts: RunOnFailureOptions): Promise<vo
   for (const action of onFailure) {
     try {
       if (action.type === 'webhook') {
-        // No explicit body → send the failure context as JSON.
+        // Single expansion pass against an allowlisted env (CRAFT_WH_* only, never all of
+        // process.env): the user's own fields are expanded once here, then the failure context
+        // (which carries error text) is attached as data and never expanded.
+        const expanded = expandWebhookAction(action, buildOnFailureWebhookEnv());
         const withBody: WebhookAction =
           action.body === undefined
-            ? { ...action, body: buildFailureBody(context), bodyFormat: action.bodyFormat ?? 'json' }
-            : action;
-        // No history writes for onFailure — log only.
-        const result = await executeWithRetry(withBody, { env: process.env as Record<string, string>, retry: { maxAttempts: 2 } });
+            ? { ...expanded, body: buildFailureBody(context), bodyFormat: action.bodyFormat ?? 'json' }
+            : expanded;
+        // No history writes for onFailure — log only. No env: already expanded.
+        const result = await executeWithRetry(withBody, { retry: { maxAttempts: 2 } });
         if (!result.success) {
           log.debug(`[onFailure] webhook ${context.automationId} → ${result.error ?? 'failed'}`);
         }
