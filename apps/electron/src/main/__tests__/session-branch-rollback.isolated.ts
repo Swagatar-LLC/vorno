@@ -384,7 +384,7 @@ describe('session branch rollback on preflight failure', () => {
   it('registers the branch session in this.sessions BEFORE running preflight (getOrCreateAgent)', async () => {
     const manager = new SessionManager()
 
-    let sessionRegisteredAtAgentCreation: boolean | null = null
+    let sessionRegisteredAtAgentCreation = null as boolean | null
 
     ;(manager as any).ensureMessagesLoaded = async (_managed: any) => {}
     ;(manager as any).getOrCreateAgent = async (managed: any) => {

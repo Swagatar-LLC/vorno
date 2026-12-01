@@ -73,7 +73,8 @@ export interface AgentSessionCallbacks {
   onPermissionRequest?: (request: {
     requestId: string;
     toolName: string;
-    command: string;
+    /** Absent for non-shell tool permission requests. */
+    command?: string;
     description: string;
     sessionId: string;
   }) => void;

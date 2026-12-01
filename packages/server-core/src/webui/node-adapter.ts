@@ -47,13 +47,13 @@ async function handleRequest(
     headers.append(raw[i], raw[i + 1])
   }
 
-  let body: Buffer | null = null
+  let body: Uint8Array<ArrayBuffer> | null = null
   if (nodeReq.method !== 'GET' && nodeReq.method !== 'HEAD') {
     const chunks: Buffer[] = []
     for await (const chunk of nodeReq) {
       chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
     }
-    body = Buffer.concat(chunks)
+    body = new Uint8Array(Buffer.concat(chunks))
   }
 
   const request = new Request(url, {
