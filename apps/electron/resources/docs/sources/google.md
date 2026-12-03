@@ -36,11 +36,20 @@ takes a few minutes. Tell the user that up front.
    if they are on Google Workspace and only they will use it; otherwise
    **External**.
 4. **APIs & Services → Credentials** (<https://console.cloud.google.com/apis/credentials>)
-   → Create credentials → **OAuth client ID** → application type **Desktop app**.
+   → Create credentials → **OAuth client ID** → application type **Web application**,
+   with the authorized redirect URI `https://agents.craft.do/auth/callback`.
 5. Copy the client ID and client secret into the source config.
 
-Desktop app type is correct: Vorno runs a local callback server and Google requires
-a client secret for Desktop clients even though the flow uses PKCE.
+Web application type is what the current code needs: the in-app sign-in sends Google
+the redirect URI `https://agents.craft.do/auth/callback`, a hosted relay, and carries
+Vorno's local callback in the request state. A Desktop app client cannot register
+that URI. Google requires the client secret even though the flow uses PKCE.
+
+**That relay is not working today.** It is upstream-hosted; Vorno does not operate
+it. On 2026-12-03 it answered with a redirect to `www.craft.do` instead of relaying,
+so expect the browser sign-in not to return to Vorno until Vorno runs its own relay
+(ADR-0025). Not tested with a real Google sign-in. Tell the user before they spend
+time in the Cloud Console; for a task that is needed now, use the in-app browser.
 
 ## The 7-day expiry trap — check this first
 
@@ -110,8 +119,8 @@ mcp__session__source_google_oauth_trigger({ sourceSlug: "{slug}" })
 ```
 
 Endpoints used: `https://accounts.google.com/o/oauth2/v2/auth` and
-`https://oauth2.googleapis.com/token`. The redirect is a local callback server;
-nothing to register beyond the Desktop app client type.
+`https://oauth2.googleapis.com/token`. The redirect URI is the relay above,
+`https://agents.craft.do/auth/callback`.
 
 ## Gotchas
 

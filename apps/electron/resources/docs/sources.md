@@ -24,7 +24,7 @@ When a user wants to add a new source, follow this conversational setup process 
 
 **Available guides:** [GitHub](./sources/github.md), [Linear](./sources/linear.md), [Slack](./sources/slack.md), [Craft](./sources/craft.md), [Gmail](./sources/gmail.md), [Google Calendar](./sources/google-calendar.md), [Google Drive](./sources/google-drive.md), [Google Docs](./sources/google-docs.md), [Google Sheets](./sources/google-sheets.md), [Outlook](./sources/outlook.md), [Microsoft Calendar](./sources/microsoft-calendar.md), [Teams](./sources/teams.md), [SharePoint](./sources/sharepoint.md), [Filesystem](./sources/filesystem.md), [Brave Search](./sources/brave-search.md), [Memory](./sources/memory.md)
 
-Google and Microsoft services also have shared prerequisite guides — [google.md](./sources/google.md) and [microsoft.md](./sources/microsoft.md) — which the service guides link to. Read those too; **Microsoft OAuth needs an environment variable that is not set by default**, and the Google flow has a refresh-token expiry trap that surfaces a week after setup.
+Google and Microsoft services also have shared prerequisite guides — [google.md](./sources/google.md) and [microsoft.md](./sources/microsoft.md) — which the service guides link to. Read those too; **a Microsoft source needs `api.microsoftOAuthClientId` set to the user's own Entra app registration** (Vorno's release builds have no built-in Microsoft app), and the Google flow has a refresh-token expiry trap that surfaces a week after setup.
 
 **If a guide exists for the service:**
 1. **Read the whole guide** before writing any config — the blocking prerequisites are not always at the top
@@ -865,23 +865,18 @@ Requires user-provided OAuth credentials in the source config:
 - `googleOAuthClientId`: Your Google OAuth Client ID
 - `googleOAuthClientSecret`: Your Google OAuth Client Secret
 
-Create credentials at [Google Cloud Console](https://console.cloud.google.com/apis/credentials) as a **Web application** client (not "Desktop app"), and add `https://thecraftagents.com/auth/callback` as an authorized redirect URI. A client secret is required.
-Uses OAuth via `source_google_oauth_trigger`. → [google.md](./sources/google.md)
+Create credentials at [Google Cloud Console](https://console.cloud.google.com/apis/credentials) as a **Web application** client (not "Desktop app"), and add `https://agents.craft.do/auth/callback` as an authorized redirect URI: that is the redirect URI the in-app sign-in sends. A client secret is required.
+Uses OAuth via `source_google_oauth_trigger`. That redirect URI is an upstream-hosted relay Vorno does not operate, and it is currently not relaying, so the sign-in is not expected to complete. → [google.md](./sources/google.md)
 
-### Microsoft services (Outlook, Calendar, Teams, SharePoint)
+### Microsoft services (Outlook, Calendar, OneDrive, Teams, SharePoint)
 Provider: `microsoft`, Type: `api`, Base URL: `https://graph.microsoft.com/v1.0/`
-**Requires the `MICROSOFT_OAUTH_CLIENT_ID` environment variable** — there is no config field for it. → [microsoft.md](./sources/microsoft.md)
+Set `microsoftService` (`outlook`, `microsoft-calendar`, `onedrive`, `teams`, `sharepoint`) or `microsoftScopes` (Microsoft Graph scopes). Teams and SharePoint need a work or school account. Uses OAuth via `source_microsoft_oauth_trigger`.
 
-### Outlook, Calendar, OneDrive, Teams, SharePoint (Microsoft)
-Provider: `microsoft`, Type: `api`, base URL `https://graph.microsoft.com/v1.0/`.
-Set `microsoftService` (`outlook`, `microsoft-calendar`, `onedrive`, `teams`, `sharepoint`) or `microsoftScopes` (Microsoft Graph scopes). Teams and SharePoint need a work or school account.
-Signs in with the built-in Microsoft app; no credentials needed. Uses OAuth via `source_microsoft_oauth_trigger`.
-
-To use the user's own app registration instead (their organization requires it, or the build has no built-in app), add:
+A build has a built-in Microsoft app only if it was built with `MICROSOFT_OAUTH_CLIENT_ID`; Vorno's release builds are not. So add the user's own app registration:
 - `microsoftOAuthClientId`: the app's Application (client) ID
 - `microsoftTenantId`: the Directory (tenant) ID or a domain. Needed for a single-tenant app; otherwise leave it out (the sign-in uses `common`).
 
-The app must have the redirect URIs `https://thecraftagents.com/auth/callback` and `http://localhost/callback` under **Mobile and desktop applications** (not Web), and no client secret. Changing `microsoftOAuthClientId` signs the source out; trigger the sign-in again. Setup guide: https://thecraftagents.com/docs/source-guides/microsoft-oauth-setup
+The app needs the redirect URIs `https://agents.craft.do/auth/callback` (what the in-app sign-in sends) and `http://localhost/callback` under **Mobile and desktop applications** (not Web), and no client secret. Changing `microsoftOAuthClientId` signs the source out; trigger the sign-in again. That relay is upstream-hosted and currently not relaying, so the sign-in is not expected to complete. → [microsoft.md](./sources/microsoft.md)
 
 ### Linear
 Provider: `linear`, Type: `mcp`

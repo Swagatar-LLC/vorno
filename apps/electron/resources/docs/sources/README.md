@@ -29,7 +29,7 @@ These files only cover what is service-specific.
 Two shared prerequisite guides, linked from the service pages:
 
 - [google.md](./google.md) — one Google Cloud OAuth client covers all five Google services.
-- [microsoft.md](./microsoft.md) — one Entra app registration covers all four Microsoft services. **Read this first; Microsoft OAuth needs an environment variable that is not set by default.**
+- [microsoft.md](./microsoft.md) — one Entra app registration covers all four Microsoft services. **Read this first; each Microsoft source must name that app in `api.microsoftOAuthClientId`.**
 
 ## If the service has no guide here
 
