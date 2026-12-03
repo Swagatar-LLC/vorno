@@ -24,8 +24,10 @@ permissions:
 jobs:
   release-macos:
     name: Build & release (macOS arm64)
-    # macos-14 is Apple Silicon — required for a native arm64 build.
-    runs-on: macos-14
+    # macos-15 is the standard Apple Silicon (arm64) image — required for a
+    # native arm64 build. Pinned rather than macos-latest, which floats to a new
+    # major image. macos-14 was retired on 2026-11-02 and no longer admits jobs.
+    runs-on: macos-15
     outputs:
       # Consumed by publish-docs: documentation is only published for a release
       # that actually reached the feed.
