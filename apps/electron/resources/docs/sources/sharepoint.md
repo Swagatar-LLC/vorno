@@ -1,8 +1,9 @@
 # SharePoint
 
-**Read [microsoft.md](./microsoft.md) first.** Microsoft OAuth requires the
-`MICROSOFT_OAUTH_CLIENT_ID` environment variable and an Entra app registration —
-neither is set up by default, and the source cannot authenticate without them.
+**Read [microsoft.md](./microsoft.md) first.** The source needs its own Entra
+app registration (`microsoftOAuthClientId` in `api`), and in-app Microsoft sign-in
+currently depends on an OAuth relay that is not working. Check both before
+promising it will work.
 
 ## config.json
 
@@ -38,7 +39,7 @@ Vorno's `sharepoint` set: `Sites.ReadWrite.All`, `User.Read`, `offline_access`.
 Read-only:
 
 ```json
-"scopes": [
+"microsoftScopes": [
   "https://graph.microsoft.com/Sites.Read.All"
 ]
 ```

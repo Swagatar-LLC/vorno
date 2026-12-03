@@ -1,8 +1,9 @@
 # Microsoft Teams
 
-**Read [microsoft.md](./microsoft.md) first.** Microsoft OAuth requires the
-`MICROSOFT_OAUTH_CLIENT_ID` environment variable and an Entra app registration —
-neither is set up by default, and the source cannot authenticate without them.
+**Read [microsoft.md](./microsoft.md) first.** The source needs its own Entra
+app registration (`microsoftOAuthClientId` in `api`), and in-app Microsoft sign-in
+currently depends on an OAuth relay that is not working. Check both before
+promising it will work.
 
 Teams has the most organizational friction of any service here. Read the *Gotchas*
 before telling the user this will work.
@@ -48,7 +49,7 @@ and it needs admin consent.
 Read-only across chats and channels:
 
 ```json
-"scopes": [
+"microsoftScopes": [
   "https://graph.microsoft.com/Chat.Read",
   "https://graph.microsoft.com/ChannelMessage.Read.All",
   "https://graph.microsoft.com/Team.ReadBasic.All",
