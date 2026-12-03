@@ -24,7 +24,7 @@ When a user wants to add a new source, follow this conversational setup process 
 
 **Available guides:** [GitHub](./sources/github.md), [Linear](./sources/linear.md), [Slack](./sources/slack.md), [Craft](./sources/craft.md), [Gmail](./sources/gmail.md), [Google Calendar](./sources/google-calendar.md), [Google Drive](./sources/google-drive.md), [Google Docs](./sources/google-docs.md), [Google Sheets](./sources/google-sheets.md), [Outlook](./sources/outlook.md), [Microsoft Calendar](./sources/microsoft-calendar.md), [Teams](./sources/teams.md), [SharePoint](./sources/sharepoint.md), [Filesystem](./sources/filesystem.md), [Brave Search](./sources/brave-search.md), [Memory](./sources/memory.md)
 
-Google and Microsoft services also have shared prerequisite guides — [google.md](./sources/google.md) and [microsoft.md](./sources/microsoft.md) — which the service guides link to. Read those too; **Microsoft OAuth needs an environment variable that is not set by default**, and the Google flow has a refresh-token expiry trap that surfaces a week after setup.
+Google and Microsoft services also have shared prerequisite guides — [google.md](./sources/google.md) and [microsoft.md](./sources/microsoft.md) — which the service guides link to. Read those too; **a Microsoft source needs `api.microsoftOAuthClientId` set to the user's own Entra app registration** (Vorno's release builds have no built-in Microsoft app), and the Google flow has a refresh-token expiry trap that surfaces a week after setup.
 
 **If a guide exists for the service:**
 1. **Read the whole guide** before writing any config — the blocking prerequisites are not always at the top
