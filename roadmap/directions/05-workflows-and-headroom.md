@@ -19,6 +19,7 @@ related-plans:
   - PLAN-051-retire-memory-provider-workers-with-agent-lifecycles.md
   - PLAN-055-auto-handoff-at-the-context-warning-threshold.md
   - PLAN-058-integrate-upstream-v0-15-0-through-v0-16-2.md
+  - PLAN-059-project-scoped-skills-for-sessions-and-automations.md
 ---
 
 # Direction 5 — Durable Workflows & Headroom
