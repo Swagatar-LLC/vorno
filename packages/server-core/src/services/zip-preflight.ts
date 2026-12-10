@@ -10,6 +10,14 @@ export interface ZipMemberMetadata {
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
+export function checkZipRangeStart(start: number, previousEnd: number): boolean {
+  return start === previousEnd;
+}
+
+export function fitsZipPayload(start: number, length: number, boundary: number): boolean {
+  return start + length <= boundary;
+}
+
 /**
  * Read-only classic ZIP preflight for use inside a future confined helper.
  * Reject unsupported variants rather than guessing at record boundaries. The
@@ -73,7 +81,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     const expandedSize = zip.readUInt32LE(central + 24);
     const offset = zip.readUInt32LE(central + 42);
     const dataOffset = offset + 30 + nameLength;
-    if (compressedSize === 0xffffffff || expandedSize === 0xffffffff || dataOffset + compressedSize > centralOffset ||
+    if (compressedSize === 0xffffffff || expandedSize === 0xffffffff || !fitsZipPayload(dataOffset, compressedSize, centralOffset) ||
         (method === 0 && compressedSize !== expandedSize) || (directory && (compressedSize || expandedSize || crc32))) {
       invalid('unsupported or inconsistent member sizes');
     }
@@ -95,7 +103,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
   entries.sort((a, b) => a.offset - b.offset);
   let next = 0;
   for (const { offset, member } of entries) {
-    if (offset !== next) throw new Error(`${JSON.stringify(member.name)}: ZIP member ranges overlap or leave a gap`);
+    if (!checkZipRangeStart(offset, next)) throw new Error(`${JSON.stringify(member.name)}: ZIP member ranges overlap or leave a gap`);
     next = member.dataOffset + member.compressedSize;
   }
   if (next !== centralOffset) throw new Error('Unexpected bytes before ZIP central directory');

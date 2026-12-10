@@ -1,6 +1,21 @@
 import { expect, test } from 'bun:test';
 import { crc32, deflateRawSync } from 'node:zlib';
-import { preflightZip } from './zip-preflight';
+import { checkZipRangeStart, fitsZipPayload, preflightZip } from './zip-preflight';
+
+test.each([
+  ['adjacent', 8, true],
+  ['overlap', 7, false],
+  ['gap', 9, false],
+] as const)('range contract: %s intervals', (_label, start, adjacent) => {
+  expect(checkZipRangeStart(start, 8)).toBe(adjacent);
+});
+
+test.each([
+  ['ends at the boundary', 4, true],
+  ['crosses the boundary', 5, false],
+] as const)('range contract: payload %s', (_label, length, fits) => {
+  expect(fitsZipPayload(8, length, 12)).toBe(fits);
+});
 
 // Classic, stored ZIP containing the single empty regular file note.txt.
 const fixture = Buffer.from('504b030414000000000000000000000000000000000000000000080000006e6f74652e747874504b0102140314000000000000000000000000000000000000000000080000000000000000000000a481000000006e6f74652e747874504b0506000000000100010036000000260000000000', 'hex');
