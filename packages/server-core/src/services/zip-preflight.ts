@@ -1,3 +1,5 @@
+import { crc32 } from 'node:zlib';
+
 export interface ZipMemberMetadata {
   name: string;
   method: 0 | 8;
@@ -9,12 +11,24 @@ export interface ZipMemberMetadata {
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+// The upper half of IBM CP437; the ASCII half retains its control bytes.
+const cp437 = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒ' +
+  'áíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐' +
+  '└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀' +
+  'αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0';
 const u16Max = 0xffff;
 const u32Max = 0xffffffff;
 
-function readExtras(zip: Buffer, start: number, end: number, header: 'local' | 'central', invalid: (reason: string) => never) {
+function isSafePath(name: string) {
+  return !!name && !/[\\:\x00-\x1f\x7f]/.test(name) && !name.startsWith('/') &&
+    name.replace(/\/$/, '').split('/').every(segment => segment && segment !== '.' && segment !== '..');
+}
+
+function readExtras(zip: Buffer, start: number, end: number, header: 'local' | 'central', rawName: Buffer, invalid: (reason: string) => never) {
   let legacyUnixSeen = false;
+  let ntfsSeen = false;
   let zip64: Buffer | undefined;
+  let unicodeName: string | undefined;
   while (start < end) {
     if (end - start < 4) invalid('truncated ZIP extra field');
     const id = zip.readUInt16LE(start);
@@ -34,10 +48,28 @@ function readExtras(zip: Buffer, start: number, end: number, header: 'local' | '
       legacyUnixSeen = true;
       continue;
     }
+    if (id === 0x000a) {
+      // Reserved dword, followed by exactly one tag 1 containing three FILETIMEs.
+      if (ntfsSeen || length !== 32 || zip.readUInt16LE(start - 28) !== 1 ||
+          zip.readUInt16LE(start - 26) !== 24) invalid('invalid NTFS timestamp extra field');
+      ntfsSeen = true;
+      continue;
+    }
+    if (id === 0x7075) {
+      const body = start - length;
+      if (unicodeName !== undefined || length <= 5 || zip[body] !== 1 ||
+          zip.readUInt32LE(body + 1) !== crc32(rawName)) invalid('invalid Unicode Path extra field');
+      try {
+        unicodeName = utf8.decode(zip.subarray(body + 5, start));
+      } catch {
+        invalid('invalid Unicode Path UTF-8');
+      }
+      continue;
+    }
     // Extended timestamps and Unix UID/GID are inert; never restore their values.
     if (id !== 0x5455 && id !== 0x7875) invalid('unsupported ZIP extra field');
   }
-  return zip64;
+  return { zip64, unicodeName };
 }
 
 function readZip64Values(extra: Buffer | undefined, fields: ReadonlyArray<readonly [number, 4 | 8]>, invalid: (reason: string) => never) {
@@ -120,32 +152,31 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     const flags = zip.readUInt16LE(central + 8);
     let name: string;
     try {
-      if (!(flags & 0x800) && rawName.some(byte => byte >= 128)) throw new Error();
-      name = utf8.decode(rawName);
+      name = flags & 0x800 ? utf8.decode(rawName) :
+        Array.from(rawName, byte => byte < 128 ? String.fromCharCode(byte) : cp437[byte - 128]).join('');
     } catch {
       throw new Error(`ZIP member ${i + 1}: unsupported name encoding`);
     }
     const invalid = (reason: string): never => { throw new Error(`${JSON.stringify(name)}: ${reason}`); };
     if (flags & 0x41) invalid('encrypted ZIP member is unreadable');
-    if (!name || /[\\:\x00-\x1f\x7f]/.test(name) || name.startsWith('/') ||
-        name.replace(/\/$/, '').split('/').some(segment => !segment || segment === '.' || segment === '..')) {
-      invalid('unsafe member path');
-    }
+    if (!isSafePath(name)) invalid('unsafe member path');
     const descriptor = (flags & 0x8) !== 0;
     const method = zip.readUInt16LE(central + 10);
     const version = zip.readUInt16LE(central + 6);
-    if (flags & ~0x808 || (method !== 0 && method !== 8) || (version > 20 && version !== 45)) {
+    // WinZip also emits the maximum-compression hint (bit 1) on stored members.
+    if (flags & ~(method === 8 ? 0x80e : 0x80a) || (method !== 0 && method !== 8) || (version > 20 && version !== 45)) {
       throw new Error(`${JSON.stringify(name)}: unsupported ZIP member variant`);
     }
     const extraEnd = nameEnd + zip.readUInt16LE(central + 30);
     const recordEnd = extraEnd + zip.readUInt16LE(central + 32);
     if (recordEnd > centralEnd) invalid('truncated ZIP central metadata');
-    const centralZip64 = readExtras(zip, nameEnd, extraEnd, 'central', invalid);
+    const { zip64: centralZip64, unicodeName: centralName } = readExtras(zip, nameEnd, extraEnd, 'central', rawName, invalid);
     const directory = name.endsWith('/');
     const attrs = zip.readUInt32LE(central + 38);
     const type = (attrs >>> 16) & 0xf000;
     const host = zip[central + 5];
-    if ((host !== 0 && host !== 3) || (type !== 0 && type !== (directory ? 0x4000 : 0x8000)) ||
+    // Accept the NTFS creator only when it claims no external attributes at all.
+    if ((host !== 0 && host !== 3 && !(host === 11 && attrs === 0)) || (type !== 0 && type !== (directory ? 0x4000 : 0x8000)) ||
         (!directory && (attrs & 0x10)) || (attrs & 0x448)) { // Includes the DOS volume-label bit.
       invalid('link or special file, or unsupported file attributes');
     }
@@ -180,14 +211,22 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
       }
       invalid('local and central ZIP headers disagree');
     }
-    const localZip64 = readExtras(zip, localNameEnd, dataOffset, 'local', invalid);
+    const { zip64: localZip64, unicodeName: localName } = readExtras(zip, localNameEnd, dataOffset, 'local', rawName, invalid);
+    const unicodeName = centralName ?? localName;
+    if (unicodeName !== undefined) {
+      if ((localName !== undefined && localName !== unicodeName) || ((flags & 0x800) && name !== unicodeName) ||
+          directory !== unicodeName.endsWith('/')) invalid('ZIP member names disagree');
+      name = unicodeName;
+      if (!isSafePath(name)) invalid('unsafe member path');
+    }
     const localExpanded32 = zip.readUInt32LE(offset + 22);
     const localCompressed32 = zip.readUInt32LE(offset + 18);
     if ((localExpanded32 === u32Max) !== (localCompressed32 === u32Max)) invalid('incomplete local ZIP64 sizes');
     const [localExpanded, localCompressed] = readZip64Values(localZip64, [[localExpanded32, 8], [localCompressed32, 8]], invalid);
     // Info-ZIP 3.0 seeds stdin's local ZIP64 expanded size from filetime() before
     // deflating to a pipe. Accept that known size only if the central size agrees.
-    const knownStdinSize = descriptor && name === '-' && method === 8 && localZip64 && localExpanded === expanded;
+    const knownStdinSize = descriptor && name === '-' && rawName.length === 1 && rawName[0] === 0x2d &&
+      method === 8 && localZip64 && localExpanded === expanded;
     if ((localExpanded !== (descriptor ? 0n : expanded) && !knownStdinSize) ||
         localCompressed !== (descriptor ? 0n : compressed)) {
       invalid('local and central ZIP headers disagree');

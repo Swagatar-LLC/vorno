@@ -6,33 +6,37 @@ import { preflightZip } from './zip-preflight';
 const fixture = Buffer.from('504b030414000000000000000000000000000000000000000000080000006e6f74652e747874504b0102140314000000000000000000000000000000000000000000080000000000000000000000a481000000006e6f74652e747874504b0506000000000100010036000000260000000000', 'hex');
 
 function classicZip(
-  members: ReadonlyArray<{ name: string; content?: string; method?: 0 | 8 }>,
+  members: ReadonlyArray<{ name: string | Buffer; content?: string; method?: 0 | 8; flags?: number; host?: number; localExtra?: Buffer; centralExtra?: Buffer }>,
   reverseCentral = false,
 ) {
   const local: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
-  for (const { name, content = '', method = 0 } of members) {
-    const filename = Buffer.from(name);
+  for (const { name, content = '', method = 0, flags = 0, host = 0, localExtra = Buffer.alloc(0), centralExtra = Buffer.alloc(0) } of members) {
+    const filename = typeof name === 'string' ? Buffer.from(name) : name;
     const expanded = Buffer.from(content);
     const payload = method === 8 ? deflateRawSync(expanded) : expanded;
     const header = Buffer.alloc(30);
     header.writeUInt32LE(0x04034b50);
     header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(flags, 6);
     header.writeUInt16LE(method, 8);
     header.writeUInt32LE(crc32(expanded), 14);
     header.writeUInt32LE(payload.length, 18);
     header.writeUInt32LE(expanded.length, 22);
     header.writeUInt16LE(filename.length, 26);
-    local.push(header, filename, payload);
+    header.writeUInt16LE(localExtra.length, 28);
+    local.push(header, filename, localExtra, payload);
 
     const record = Buffer.alloc(46);
     record.writeUInt32LE(0x02014b50);
     record.writeUInt16LE(20, 4);
+    record[5] = host;
     header.copy(record, 6, 4, 28);
+    record.writeUInt16LE(centralExtra.length, 30);
     record.writeUInt32LE(offset, 42);
-    central.push(Buffer.concat([record, filename]));
-    offset += header.length + filename.length + payload.length;
+    central.push(Buffer.concat([record, filename, centralExtra]));
+    offset += header.length + filename.length + localExtra.length + payload.length;
   }
   const directory = Buffer.concat(reverseCentral ? central.reverse() : central);
   const end = Buffer.alloc(22);
@@ -43,6 +47,44 @@ function classicZip(
   end.writeUInt32LE(offset, 16);
   return Buffer.concat([...local, directory, end]);
 }
+
+function unicodePath(raw: Buffer, name: string, checksum = crc32(raw)) {
+  const prefix = Buffer.alloc(9);
+  prefix.writeUInt16LE(0x7075);
+  prefix.writeUInt16LE(5 + Buffer.byteLength(name), 2);
+  prefix[4] = 1;
+  prefix.writeUInt32LE(checksum, 5);
+  return Buffer.concat([prefix, Buffer.from(name)]);
+}
+
+test('decodes CP437 and flagged UTF-8 within the same archive', () => {
+  const zip = classicZip([{ name: Buffer.from('9b2e747874', 'hex') }, { name: '€_for_Dollar.txt', flags: 0x800 }]);
+  expect(preflightZip(zip).map(member => member.name)).toEqual(['¢.txt', '€_for_Dollar.txt']);
+});
+
+test('uses the verified Unicode Path from either header', () => {
+  const name = Buffer.from('receipt.txt');
+  const extra = unicodePath(name, 'reçu.txt');
+  const zip = classicZip([{ name, localExtra: extra }]);
+  expect(preflightZip(zip)[0]?.name).toBe('reçu.txt');
+  expect(preflightZip(classicZip([{ name, centralExtra: extra }]))[0]?.name).toBe('reçu.txt');
+});
+
+test('refuses inconsistent Unicode metadata for ordinary names', () => {
+  const name = Buffer.from('receipt.txt');
+  const localExtra = unicodePath(name, 'reçu.txt');
+  const centralExtra = unicodePath(name, 'reçus.txt');
+  expect(() => preflightZip(classicZip([{ name, localExtra, centralExtra }]))).toThrow(/name.*disagree/);
+  expect(() => preflightZip(classicZip([{ name, localExtra: unicodePath(name, 'reçu.txt', 0) }]))).toThrow(/invalid Unicode Path/);
+  expect(() => preflightZip(classicZip([{ name, flags: 0x800, localExtra }]))).toThrow(/name.*disagree/);
+  expect(() => preflightZip(classicZip([{ name, localExtra: Buffer.concat([localExtra, localExtra]) }]))).toThrow(/invalid Unicode Path/);
+  expect(() => preflightZip(classicZip([{ name, centralExtra: unicodePath(name, 'receipt/') }]))).toThrow(/name.*disagree/);
+  expect(() => preflightZip(classicZip([{ name, localExtra }, { name: 'reçu.txt', flags: 0x800 }]))).toThrow(/ambiguous member path/);
+});
+
+test('accepts a WinZip stored-member compression hint with empty NTFS attributes', () => {
+  expect(preflightZip(classicZip([{ name: 'receipt.txt', host: 11, flags: 2 }]))[0]?.name).toBe('receipt.txt');
+});
 
 test.each([
   ['duplicate files', ['note', 'note']],
@@ -123,7 +165,7 @@ test('ignores a member comment without changing payload bounds', () => {
   expect(preflightZip(Buffer.concat([records, comment, end]))).toEqual(preflightZip(fixture));
 });
 
-function withLegacyUnixExtras(local: Buffer, central: Buffer) {
+function withExtras(local: Buffer, central: Buffer) {
   const header = Buffer.from(fixture.subarray(0, 38));
   const directory = Buffer.from(fixture.subarray(38, -22));
   const end = Buffer.from(fixture.subarray(-22));
@@ -137,9 +179,16 @@ function withLegacyUnixExtras(local: Buffer, central: Buffer) {
 
 const legacyUnixLocal = Buffer.from('55580c00010000000200000003000400', 'hex');
 const legacyUnixCentral = Buffer.from('555808000100000002000000', 'hex');
+const ntfsTimes = Buffer.from('0a0020000000000001001800' + '01'.repeat(24), 'hex');
+
+test.each([Buffer.alloc(0), ntfsTimes])('ignores bounded NTFS timestamps', local => {
+  expect(preflightZip(withExtras(local, ntfsTimes))).toEqual([
+    { ...preflightZip(fixture)[0], dataOffset: 38 + local.length },
+  ]);
+});
 
 test('ignores fixed-width legacy Info-ZIP Unix metadata used by Finder', () => {
-  expect(preflightZip(withLegacyUnixExtras(legacyUnixLocal, legacyUnixCentral))).toEqual([
+  expect(preflightZip(withExtras(legacyUnixLocal, legacyUnixCentral))).toEqual([
     { ...preflightZip(fixture)[0], dataOffset: 38 + legacyUnixLocal.length },
   ]);
 });
@@ -149,7 +198,14 @@ test.each([
   ['central field carrying UID/GID', legacyUnixLocal, legacyUnixLocal],
   ['repeated local field', Buffer.concat([legacyUnixLocal, legacyUnixLocal]), legacyUnixCentral],
 ] as const)('refuses unexpected legacy Info-ZIP Unix metadata: %s', (_label, local, central) => {
-  expect(() => preflightZip(withLegacyUnixExtras(local, central))).toThrow(/invalid legacy Info-ZIP Unix extra field/);
+  expect(() => preflightZip(withExtras(local, central))).toThrow(/invalid legacy Info-ZIP Unix extra field/);
+});
+
+test('refuses duplicate NTFS fields and an unexpected timestamp tag length', () => {
+  const wrongWidth = Buffer.from(ntfsTimes);
+  wrongWidth.writeUInt16LE(23, 10);
+  expect(() => preflightZip(withExtras(wrongWidth, ntfsTimes))).toThrow(/invalid NTFS timestamp/);
+  expect(() => preflightZip(withExtras(ntfsTimes, Buffer.concat([ntfsTimes, ntfsTimes])))).toThrow(/invalid NTFS timestamp/);
 });
 
 test('rejects a truncated archive', () => {
