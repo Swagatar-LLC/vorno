@@ -1,10 +1,24 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { join } from 'node:path';
 
 const [input, stage, mode] = process.argv.slice(2);
 if (process.version !== 'v26.8.1' || process.arch !== 'arm64') throw Error('wrong runtime');
+async function connectCanary() {
+  const port = Number(process.env.SMOKE_LOOPBACK_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('invalid loopback port');
+  await new Promise((resolve, reject) => {
+    const socket = createConnection({ host: '127.0.0.1', port, family: 4 });
+    socket.once('error', reject);
+    socket.once('connect', () => { socket.destroy(); resolve(); });
+  });
+}
+if (mode === 'network-control') {
+  await connectCanary();
+  process.exit(0);
+}
 if (readFileSync(0).length || 'PATH' in process.env) throw Error('ambient input');
 try { fstatSync(199); throw Error('inherited descriptor'); }
 catch (e) { if (e.code !== 'EBADF') throw e; }
@@ -27,4 +41,12 @@ if (mode === 'diagnostics') {
   process.stderr.write('x'.repeat(8192));
   await new Promise(resolve => setTimeout(resolve, 30_000));
 }
-console.log(JSON.stringify({ size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }));
+let networkDenied;
+if (mode === 'network') {
+  try { await connectCanary(); throw Error('unexpected loopback connection'); }
+  catch (e) {
+    if (!['EPERM', 'EACCES'].includes(e.code)) throw e;
+    networkDenied = e.code;
+  }
+}
+console.log(JSON.stringify({ size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), networkDenied }));

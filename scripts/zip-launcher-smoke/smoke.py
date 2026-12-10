@@ -1,12 +1,14 @@
-"""Offline Darwin arm64 package-layout smoke. Accepts only the pinned Node binary."""
+"""Darwin arm64 package-layout smoke; network probes are loopback-only."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import select
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -77,11 +79,13 @@ def launch(root, relative, pins, run, env, mode, backend=BACKEND):
         print(f'invalid resources: {error}', flush=True)
         return 'invalid resources'
     stage = Path(tempfile.mkdtemp(dir=run, prefix='pending-'))
-    source = run / 'input'
-    node, helper, openssl = (resources / name for name in ('node', 'fixture.mjs', 'openssl.cnf'))
-    q = lambda p: json.dumps(str(p), ensure_ascii=False)
-    profile = run / 'fixture.sb'
-    profile.write_text(f'''(version 1)
+    removable = True
+    try:
+        source = run / 'input'
+        node, helper, openssl = (resources / name for name in ('node', 'fixture.mjs', 'openssl.cnf'))
+        q = lambda p: json.dumps(str(p), ensure_ascii=False)
+        profile = run / 'fixture.sb'
+        profile.write_text(f'''(version 1)
 (deny default)
 (import "dyld-support.sb")
 (allow process-exec (literal {q(node)}))
@@ -92,11 +96,9 @@ def launch(root, relative, pins, run, env, mode, backend=BACKEND):
 (allow file-write* (subpath {q(stage)}))
 (deny network*)
 ''')
-    argv = [resources / 'launcher', profile, node, '--jitless', helper, source, stage, mode]
-    started = time.monotonic()
-    deadline = started + (0.75 if mode == 'deadline' else 5)
-    removable = True
-    try:
+        argv = [resources / 'launcher', profile, node, '--jitless', helper, source, stage, mode]
+        started = time.monotonic()
+        deadline = started + (0.75 if mode == 'deadline' else 5)
         proc = subprocess.Popen(argv, cwd=run, env={**env, 'OPENSSL_CONF': str(openssl)},
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 close_fds=True, start_new_session=True)
@@ -129,11 +131,16 @@ def launch(root, relative, pins, run, env, mode, backend=BACKEND):
             return 'fsize'
         check(proc.returncode == 0 and not err, bytes(err))
         expected = hashlib.sha256(DATA).hexdigest()
+        receipt = json.loads(out)
+        if mode == 'network':
+            denial = receipt.pop('networkDenied', None)
+            check(denial in ('EPERM', 'EACCES'), 'missing explicit network denial')
+            print(f'loopback connect denied: {denial}', flush=True)
         output = stage / 'record.blob'
         check(inventory == {'record.blob': len(DATA)} and not output.is_symlink()
               and stat.S_ISREG(output.stat().st_mode) and output.stat().st_nlink == 1
               and stat.S_IMODE(output.stat().st_mode) == 0o600 and digest(output) == expected
-              and json.loads(out) == {'size': len(DATA), 'sha256': expected}, 'fixture result mismatch')
+              and receipt == {'size': len(DATA), 'sha256': expected}, 'fixture result mismatch')
         print(f'output sha256={expected}', flush=True)
         return 'ok'
     finally:
@@ -146,6 +153,19 @@ def smoke(root, relative, pins, run, env):
     source.write_bytes(DATA)
     source.chmod(0o400)
     (Path(env['HOME']) / 'canary').write_text('synthetic sibling')
+    profile = run / 'fixture.sb'
+    profile.mkdir()
+    try:
+        try:
+            launch(root, relative, pins, run, env, 'ok')
+        except IsADirectoryError as error:
+            check(error.filename == str(profile), 'wrong setup failure')
+        else:
+            raise RuntimeError('profile-write failure not triggered')
+        check(not list(run.glob('pending-*')), 'profile-write failure leaked a stage')
+        print('PASS profile-write failure: stage absent', flush=True)
+    finally:
+        profile.rmdir()
     for mode, expected in [('backend', 'backend unavailable'), ('ok', 'ok'), ('deadline', 'deadline'),
                            ('fsize', 'fsize'), ('diagnostics', 'diagnostics')]:
         if mode == 'backend':
@@ -156,6 +176,24 @@ def smoke(root, relative, pins, run, env):
         if mode == 'backend':
             check(not (run / 'fixture.sb').exists(), 'missing backend reached launch setup')
         print(f'PASS {mode}: {outcome}; stage absent; input intact', flush=True)
+    resources = verified(root, relative, pins)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        listener.settimeout(1)
+        probe_env = {**env, 'SMOKE_LOOPBACK_PORT': str(listener.getsockname()[1]),
+                     'OPENSSL_CONF': str(resources / 'openssl.cnf')}
+        subprocess.run([resources / 'node', '--jitless', resources / 'fixture.mjs', source, run, 'network-control'],
+                       cwd=run, env=probe_env, stdin=subprocess.DEVNULL, check=True, timeout=5)
+        peer, address = listener.accept()
+        with peer:
+            check(address[0] == '127.0.0.1', 'unexpected canary peer')
+        print('PASS network control: same Node connected to loopback', flush=True)
+        check(launch(root, relative, pins, run, probe_env, 'network') == 'ok', 'network probe failed')
+        check(not select.select([listener], [], [], 0)[0], 'unexpected confined connection at listener')
+        check(not list(run.glob('pending-*')) and source.read_bytes() == DATA
+              and not (Path(env['HOME']) / 'outside').exists(), 'network probe cleanup or isolation failed')
+        print('PASS network: no confined connection; stage absent; input intact', flush=True)
     helper = root / relative / 'fixture.mjs'
     (run / 'fixture.sb').unlink()
     original = helper.read_bytes()
