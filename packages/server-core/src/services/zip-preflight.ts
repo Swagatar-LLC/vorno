@@ -10,6 +10,17 @@ export interface ZipMemberMetadata {
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
+function checkIgnoredExtras(zip: Buffer, start: number, end: number, invalid: (reason: string) => never) {
+  while (start < end) {
+    if (end - start < 4) invalid('truncated ZIP extra field');
+    const id = zip.readUInt16LE(start);
+    start += 4 + zip.readUInt16LE(start + 2);
+    if (start > end) invalid('truncated ZIP extra field');
+    // Extended timestamps and Unix UID/GID are inert; never restore their values.
+    if (id !== 0x5455 && id !== 0x7875) invalid('unsupported ZIP extra field');
+  }
+}
+
 /**
  * Read-only classic ZIP preflight for use inside a future confined helper.
  * Reject unsupported variants rather than guessing at record boundaries. The
@@ -17,10 +28,14 @@ const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
  * and CRCs are claims, not evidence of the decoded size or integrity.
  */
 export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadata[] {
-  const end = zip.length - 22;
-  if (end < 0 || zip.readUInt32LE(end) !== 0x06054b50 || zip.readUInt16LE(end + 20) !== 0) {
-    throw new Error('ZIP end record missing or unsupported archive comment');
+  const lastEnd = zip.length - 22;
+  let end = -1;
+  for (let pos = lastEnd; pos >= Math.max(0, lastEnd - 0xffff); pos--) {
+    if (zip.readUInt32LE(pos) !== 0x06054b50 || zip.readUInt16LE(pos + 20) !== lastEnd - pos) continue;
+    if (end !== -1) throw new Error('Ambiguous ZIP end record');
+    end = pos;
   }
+  if (end < 0) throw new Error('ZIP end record missing');
   const count = zip.readUInt16LE(end + 10);
   const centralOffset = zip.readUInt32LE(end + 16);
   if (zip.readUInt32LE(end + 4) !== 0 || zip.readUInt16LE(end + 8) !== count ||
@@ -54,12 +69,16 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
         name.replace(/\/$/, '').split('/').some(segment => !segment || segment === '.' || segment === '..')) {
       invalid('unsafe member path');
     }
-    // No descriptors, extras, unsupported features or alternate pathname sources.
+    // No descriptors, unsupported features or alternate pathname sources.
     const method = zip.readUInt16LE(central + 10);
     if (flags & ~0x800 || (method !== 0 && method !== 8) || zip.readUInt16LE(central + 6) > 20 ||
-        zip.readUInt16LE(central + 30) || zip.readUInt16LE(central + 34)) {
+        zip.readUInt16LE(central + 34)) {
       throw new Error(`${JSON.stringify(name)}: unsupported ZIP member variant`);
     }
+    const extraEnd = nameEnd + zip.readUInt16LE(central + 30);
+    const recordEnd = extraEnd + zip.readUInt16LE(central + 32);
+    if (recordEnd > end) invalid('truncated ZIP central metadata');
+    checkIgnoredExtras(zip, nameEnd, extraEnd, invalid);
     const directory = name.endsWith('/');
     const attrs = zip.readUInt32LE(central + 38);
     const type = (attrs >>> 16) & 0xf000;
@@ -72,7 +91,9 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     const compressedSize = zip.readUInt32LE(central + 20);
     const expandedSize = zip.readUInt32LE(central + 24);
     const offset = zip.readUInt32LE(central + 42);
-    const dataOffset = offset + 30 + nameLength;
+    const localNameEnd = offset + 30 + nameLength;
+    if (localNameEnd > centralOffset) invalid('unsupported or inconsistent member sizes');
+    const dataOffset = localNameEnd + zip.readUInt16LE(offset + 28);
     if (compressedSize === 0xffffffff || expandedSize === 0xffffffff || dataOffset + compressedSize > centralOffset ||
         (method === 0 && compressedSize !== expandedSize) || (directory && (compressedSize || expandedSize || crc32))) {
       invalid('unsupported or inconsistent member sizes');
@@ -82,14 +103,15 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
         zip.readUInt16LE(offset + 6) !== flags || zip.readUInt16LE(offset + 8) !== method ||
         zip.readUInt32LE(offset + 14) !== crc32 || zip.readUInt32LE(offset + 18) !== compressedSize ||
         zip.readUInt32LE(offset + 22) !== expandedSize || zip.readUInt16LE(offset + 26) !== nameLength ||
-        zip.readUInt16LE(offset + 28) !== 0 || !zip.subarray(offset + 30, dataOffset).equals(rawName)) {
+        !zip.subarray(offset + 30, localNameEnd).equals(rawName)) {
       if (zip.readUInt32LE(offset) === 0x04034b50 && (zip.readUInt16LE(offset + 6) & 0x41)) {
         invalid('encrypted ZIP member is unreadable');
       }
       invalid('local and central ZIP headers disagree');
     }
+    checkIgnoredExtras(zip, localNameEnd, dataOffset, invalid);
     entries.push({ offset, member: { name, method, directory, dataOffset, compressedSize, expandedSize, crc32 } });
-    central = nameEnd + zip.readUInt16LE(central + 32);
+    central = recordEnd;
   }
   if (central !== end) throw new Error('Invalid ZIP central directory length');
   entries.sort((a, b) => a.offset - b.offset);

@@ -85,7 +85,7 @@ test.each([
   ['data descriptor', 8, 0x08, /unsupported ZIP member variant/],
   ['compression method', 10, 12, /unsupported ZIP member variant/],
   ['version needed', 6, 45, /unsupported ZIP member variant/],
-  ['central extra field', 30, 1, /unsupported ZIP member variant/],
+  ['truncated central extra field', 30, 1, /truncated ZIP central metadata/],
   ['member start disk', 34, 1, /unsupported ZIP member variant/],
   ['creator host', 4, 0x0a14, /unsupported file attributes/],
   ['DOS reparse point', 38, 0x400, /unsupported file attributes/],
@@ -99,7 +99,7 @@ test.each([
 test.each([
   ['multi-disk', 4, 1, /ZIP64, multi-disk/],
   ['ZIP64 count marker', 10, 0xffff, /ZIP64, multi-disk/],
-  ['archive comment', 20, 1, /unsupported archive comment/],
+  ['truncated archive comment', 20, 1, /end record/],
 ] as const)('refuses unsupported %s end metadata', (_label, offset, value, error) => {
   const zip = Buffer.from(fixture);
   const end = zip.length - 22;
@@ -110,6 +110,16 @@ test.each([
 
 test('returns the validated data range and original name without extracting', () => {
   expect(preflightZip(fixture)).toEqual([{ name: 'note.txt', method: 0, directory: false, dataOffset: 38, compressedSize: 0, expandedSize: 0, crc32: 0 }]);
+});
+
+test('ignores a member comment without changing payload bounds', () => {
+  const comment = Buffer.from('Receipt');
+  const end = Buffer.from(fixture.subarray(-22));
+  const central = end.readUInt32LE(16);
+  const records = Buffer.from(fixture.subarray(0, -22));
+  records.writeUInt16LE(comment.length, central + 32);
+  end.writeUInt32LE(end.readUInt32LE(12) + comment.length, 12);
+  expect(preflightZip(Buffer.concat([records, comment, end]))).toEqual(preflightZip(fixture));
 });
 
 test('rejects a truncated archive', () => {

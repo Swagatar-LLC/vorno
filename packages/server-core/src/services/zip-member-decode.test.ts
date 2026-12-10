@@ -12,6 +12,19 @@ function packet(bytes = content, level: 0 | 6 = 0) {
   return Buffer.from(zipSync({ 'records/received.txt': bytes }, { level }));
 }
 
+test('decodes Info-ZIP timestamp and UID/GID extras with an archive comment', async () => {
+  // Apple Info-ZIP 3.0: printf 'Record packet comment\n' | /usr/bin/zip -z packet.zip received.txt
+  // received.txt contained `content`; default extra fields were left enabled.
+  const zip = Buffer.from('UEsDBAoAAAAAAAAAIVysCAZVLQAAAC0AAAAMABwAcmVjZWl2ZWQudHh0VVQJAANQ/1VpUP9VaXV4CwABBPUBAAAEFAAAAFF1YXJ0ZXJseSByZWNvcmQgcGFja2V0OiBkZWxpdmVyeSBjb25maXJtZWQuClBLAQIeAwoAAAAAAAAAIVysCAZVLQAAAC0AAAAMABgAAAAAAAEAAACkgQAAAAByZWNlaXZlZC50eHRVVAUAA1D/VWl1eAsAAQT1AQAABBQAAABQSwUGAAAAAAEAAQBSAAAAcwAAABUAUmVjb3JkIHBhY2tldCBjb21tZW50', 'base64');
+  const [entry] = preflightZip(zip);
+  assert.equal(entry.name, 'received.txt');
+  assert.equal(entry.dataOffset, 70);
+  const chunks: Buffer[] = [];
+  const result = await decodeZipMember(zip, entry, limits, chunk => { chunks.push(Buffer.from(chunk)); });
+  assert.deepEqual(Buffer.concat(chunks), content);
+  assert.deepEqual(result, { size: content.length, sha256: createHash('sha256').update(content).digest('hex') });
+});
+
 for (const level of [0, 6] as const) {
   test(`decodes a preflight-approved file with compression level ${level}`, async () => {
     const zip = packet(content, level);
