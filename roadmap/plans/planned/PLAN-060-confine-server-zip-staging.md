@@ -11,6 +11,7 @@ related-suvs:
   - SUV-0081-preflight-classic-zip-metadata-before-decoding.md
   - SUV-0082-decode-preflighted-classic-zip-members.md
   - SUV-0083-accept-common-zip-metadata-variants.md
+  - SUV-0084-smoke-test-the-packaged-zip-helper-launcher.md
 blocked-by: []
 ---
 

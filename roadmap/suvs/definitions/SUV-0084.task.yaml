@@ -1,0 +1,72 @@
+id: suv-0084-smoke-test-the-packaged-zip-helper-launcher
+title: SUV-0084 - Smoke test the packaged ZIP helper launcher
+goal: Prove the dedicated launcher from both local macOS arm64 package layouts using a synthetic helper.
+acceptance_criteria: |
+  Grade against every SUV-0084 criterion on the exact frozen candidate.
+  Require VERDICT: PASS from adversarial-verify; unavailable prerequisites,
+  missing receipts, failed commands, or changed candidate mean FAIL.
+  This definition is planned only. Its execution requires separate authorization.
+  A pass does not authorize intake, runtime selection, signing, release or publication.
+nodes:
+  - id: scope
+    title: Pin scope and candidate base
+    prompt: |
+      Read-only. Resolve the caller-assigned dedicated checkout; read AGENTS.md,
+      PLAN-060 and SUV-0084. Check the expected base
+      0bc176684f2d6f2f30b862e1b32987020e456e59 and report status before any edits.
+      Identify the approved Darwin arm64 runner and isolated scratch location;
+      never use a live profile, install a runtime, commit or publish.
+  - id: runtime-review
+    title: Review the provisional runtime and native launch contract
+    depends_on: [scope]
+    prompt: |
+      Read-only. Review provenance, version, architecture and digest of the
+      supplied pre-existing runtime; do not install, fetch or silently substitute.
+      Review dedicated native confinement, threaded-host launch safety, bounds,
+      fail-closed checks and benign fixture design. Scratch proof is not a pass.
+      Scope: ${nodes.scope.output}
+  - id: package-review
+    title: Specify offline artifact layouts and smoke entry
+    depends_on: [scope]
+    prompt: |
+      Read-only. Trace Electron macOS resources and scripts/build-server.ts for
+      the Darwin arm64 packages/server bundle; define deterministic placement,
+      trusted root resolution, offline/no-publish assembly and relocated smoke.
+      Do not use apps/server, production signing, live app startup or intake.
+      Scope: ${nodes.scope.output}
+  - id: implement
+    title: Build the focused launcher and package smoke candidate
+    depends_on: [scope, runtime-review, package-review]
+    prompt: |
+      Stop if prerequisites are missing or unapproved. Use only the assigned
+      worktree and synthetic fixtures in isolated HOME, CRAFT_CONFIG_DIR and TMPDIR.
+      Implement only the dedicated native launcher and offline resource staging.
+      Record exact commands and freeze identity by base, diff (including new
+      files), and artifact hashes. No application wiring, malicious fixtures,
+      vulnerability reproduction, signing, commit, merge or publish.
+      Scope: ${nodes.scope.output}
+      Runtime review: ${nodes.runtime-review.output}
+      Package review: ${nodes.package-review.output}
+  - id: verify
+    title: Exercise both relocated candidates on the approved native runner
+    depends_on: [implement]
+    prompt: |
+      Separate reviewer; no checkout edits. Match candidate identity first.
+      Run only focused benign checks from extracted/copied candidates without
+      checkout dependency and with isolated HOME, CRAFT_CONFIG_DIR and TMPDIR.
+      Record exact commands, provenance, hashes, architecture, backend, limits,
+      exit statuses, child/stage observations and each SUV acceptance result.
+      Check success, refusal and cleanup without exploit fixtures. If unavailable,
+      report the exact blocker; never substitute scratch, proxy or source-only runs.
+      Candidate: ${nodes.implement.output}
+  - id: adversarial-verify
+    title: Challenge scope and receipts before review
+    depends_on: [implement, verify]
+    prompt: |
+      Separate read-only reviewer. Match frozen inputs and stage receipts against
+      SUV-0084; question fallback and proof gaps using source review and benign
+      controls only. No vulnerability reproduction. Do not infer ZIP intake,
+      production signing, Linux support or product sandbox acceptance. End with
+      VERDICT: PASS or VERDICT: FAIL and the evidence or missing criterion.
+      Candidate: ${nodes.implement.output}
+      Verification: ${nodes.verify.output}
