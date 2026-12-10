@@ -68,6 +68,17 @@ const offsetOnly = Buffer.from(
   '000000004a0100000000000001000000504b05060000000003000300ae00' +
   '00009c000000070072656365697074', 'hex');
 
+// Apple Info-ZIP 3.0 (Apple build Oct 3 2026): with a regular file containing
+// b'hello zip64\n', /usr/bin/zip -q - - < note.txt | dd of=stream.zip.
+// The pipe (not redirection to a seekable ZIP) keeps the descriptor.
+const appleInfoZipPipe = Buffer.from(
+  '504b03042d0008000800fb258a5d00000000ffffffffffffffff010014' +
+  '002d010010000c000000000000000000000000000000cb48cdc9c957a8' +
+  'ca2c3033e10200504b0708eae34fed0e000000000000000c0000000000' +
+  '0000504b01021e032d0008000800fb258a5deae34fed0e0000000c0000' +
+  '00010000000000000001000000a481000000002d504b05060000000001' +
+  '0001002f000000590000000000', 'hex');
+
 const streamEnd = streaming.length - 22;
 const streamCentral = streaming.readUInt32LE(streamEnd + 16);
 // ZIP permits dropping the optional descriptor signature; adjust the directory offset.
@@ -77,6 +88,7 @@ unsigned.writeUInt32LE(streamCentral - 4, unsigned.length - 6);
 test.each([
   ['Python seekable', seekable, ['note.txt']],
   ['Python streaming', streaming, ['note.txt']],
+  ['Apple Info-ZIP piped stdout', appleInfoZipPipe, ['-']],
   ['bsdtar forced ZIP64', libarchive, ['note.txt']],
   ['Python low ZIP64 threshold', central, ['note.txt', 'next.txt']],
   ['Python ZIP64 offset only with archive comment', offsetOnly, ['note.txt', 'next.txt', 'last.txt']],

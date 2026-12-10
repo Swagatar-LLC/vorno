@@ -185,7 +185,11 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     const localCompressed32 = zip.readUInt32LE(offset + 18);
     if ((localExpanded32 === u32Max) !== (localCompressed32 === u32Max)) invalid('incomplete local ZIP64 sizes');
     const [localExpanded, localCompressed] = readZip64Values(localZip64, [[localExpanded32, 8], [localCompressed32, 8]], invalid);
-    if (localExpanded !== (descriptor ? 0n : expanded) || localCompressed !== (descriptor ? 0n : compressed)) {
+    // Info-ZIP 3.0 seeds stdin's local ZIP64 expanded size from filetime() before
+    // deflating to a pipe. Accept that known size only if the central size agrees.
+    const knownStdinSize = descriptor && name === '-' && method === 8 && localZip64 && localExpanded === expanded;
+    if ((localExpanded !== (descriptor ? 0n : expanded) && !knownStdinSize) ||
+        localCompressed !== (descriptor ? 0n : compressed)) {
       invalid('local and central ZIP headers disagree');
     }
     if ((localVersion !== 45 && localZip64) || (version !== 45 && centralZip64)) invalid('unsupported ZIP member variant');
