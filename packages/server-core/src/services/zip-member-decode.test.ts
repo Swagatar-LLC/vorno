@@ -40,6 +40,17 @@ for (const level of [0, 6] as const) {
   }
 }
 
+test('aborts discarded deflate verification above the ratio bound, without masking byte limits', async () => {
+  const records = Buffer.from(Array.from({ length: 80 }, (_, i) => `Record ${i}: received\n`).join(''));
+  const zip = packet(records, 6);
+  const [entry] = preflightZip(zip);
+  const budget = { memberBytes: records.length, remainingTotalBytes: records.length, ratio: 0.5 };
+  const sink = () => assert.fail('rejected member must not call the sink');
+  await assert.rejects(decodeZipMember(zip, entry, budget, sink), /ratio limit \(0\.5\) during verification/);
+  await assert.rejects(decodeZipMember(zip, entry, { ...budget, memberBytes: records.length - 1 }, sink), /member byte limit/);
+  await assert.rejects(decodeZipMember(zip, entry, { ...budget, remainingTotalBytes: records.length - 1 }, sink), /total byte limit/);
+});
+
 test('streams deflate output from a private snapshot despite caller and sink mutations', async () => {
   const records = Buffer.from(Array.from({ length: 160 }, (_, i) => `Record ${i}: received\n`).join(''));
   const zip = packet(records, 6);

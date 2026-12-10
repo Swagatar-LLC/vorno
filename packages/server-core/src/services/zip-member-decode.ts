@@ -54,11 +54,18 @@ export async function decodeZipMember(
     let measuredSize = data.length;
     if (method === 8) {
       const verifier = createInflateRaw({ chunkSize: 1024, finishFlush: constants.Z_FINISH });
+      // Keep byte-cap precedence when the declared output already exceeds a cap.
+      const canAbortForRatio = expandedSize <= memberBytes && expandedSize <= remainingTotalBytes;
+      const fullSpan = data.length || 1;
       measuredSize = 0;
       await pipeline(Readable.from(chunks(data)), verifier, new Writable({
         write(chunk: Buffer, _encoding, done) {
           if (chunk.length > max - measuredSize) return done(byteLimitError(measuredSize + chunk.length));
           measuredSize += chunk.length;
+          // The full span gives a lower bound on the final ratio using the same rounding.
+          if (canAbortForRatio && measuredSize / fullSpan > ratio) {
+            return done(new Error(`ratio limit (${ratio}) during verification`));
+          }
           done();
         },
       }));
