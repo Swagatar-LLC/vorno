@@ -123,6 +123,14 @@ function readDirectory(zip: Buffer, end: number, maxMembers: number) {
   return { count: Number(count), centralOffset: Number(centralOffset), centralEnd, zip64: centralEnd !== end };
 }
 
+export function checkZipRangeStart(start: number, previousEnd: number): boolean {
+  return start === previousEnd;
+}
+
+export function fitsZipPayload(start: number, length: number | bigint, boundary: number): boolean {
+  return BigInt(start) + BigInt(length) <= BigInt(boundary);
+}
+
 /**
  * Read-only single-disk ZIP preflight for use inside a future confined helper.
  * Reject unsupported variants rather than guessing at record boundaries. The
@@ -192,7 +200,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     const localNameEnd = offset + 30 + nameLength;
     const dataOffset = localNameEnd + zip.readUInt16LE(offset + 28);
     // The decoder separately enforces the configured measured-output budgets.
-    if (BigInt(dataOffset) + compressed > BigInt(centralOffset) || expanded > BigInt(Number.MAX_SAFE_INTEGER) ||
+    if (!fitsZipPayload(dataOffset, compressed, centralOffset) || expanded > BigInt(Number.MAX_SAFE_INTEGER) ||
         (method === 0 && compressed !== expanded) || (directory && (compressed || expanded || crc32))) {
       invalid('unsupported or inconsistent member sizes');
     }
@@ -242,7 +250,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
   entries.sort((a, b) => a.offset - b.offset);
   let next = 0;
   for (const [i, { offset, descriptor, version, requireWide, member }] of entries.entries()) {
-    if (offset !== next) throw new Error(`${JSON.stringify(member.name)}: ZIP member ranges overlap or leave a gap`);
+    if (!checkZipRangeStart(offset, next)) throw new Error(`${JSON.stringify(member.name)}: ZIP member ranges overlap or leave a gap`);
     next = member.dataOffset + member.compressedSize;
     if (descriptor) {
       // Only the space between the payload and the next record can hold a descriptor.
