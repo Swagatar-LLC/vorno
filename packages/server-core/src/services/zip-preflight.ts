@@ -242,7 +242,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     if ((localVersion !== 45 && localZip64) || (version !== 45 && centralZip64)) invalid('unsupported ZIP member variant');
     const needsZip64 = version === 45 && !(zip64Trailer || localZip64 || centralZip64);
     if (needsZip64 && !descriptor) invalid('unsupported ZIP member variant');
-    const member = { name, method, directory, dataOffset, compressedSize: Number(compressed), expandedSize: Number(expanded), crc32 };
+    const member: ZipMemberMetadata = { name, method, directory, dataOffset, compressedSize: Number(compressed), expandedSize: Number(expanded), crc32 };
     entries.push({ offset, descriptor, version: localVersion, requireWide: !!localZip64 || centralWideSizes || needsZip64, member });
     central = recordEnd;
   }
