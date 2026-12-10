@@ -65,7 +65,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     const type = (attrs >>> 16) & 0xf000;
     const host = zip[central + 5];
     if ((host !== 0 && host !== 3) || (type !== 0 && type !== (directory ? 0x4000 : 0x8000)) ||
-        (!directory && (attrs & 0x10)) || (attrs & 0x440)) {
+        (!directory && (attrs & 0x10)) || (attrs & 0x448)) { // Includes the DOS volume-label bit.
       invalid('link or special file, or unsupported file attributes');
     }
     const crc32 = zip.readUInt32LE(central + 16);
@@ -99,6 +99,16 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     next = member.dataOffset + member.compressedSize;
   }
   if (next !== centralOffset) throw new Error('Unexpected bytes before ZIP central directory');
+  // A trailing slash puts equal paths and descendants next to their parent in lexical order.
+  const paths = entries.map(({ member }) => ({ member, key: member.directory ? member.name : `${member.name}/` }));
+  paths.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  for (let i = 1; i < paths.length; i++) {
+    const parent = paths[i - 1];
+    const child = paths[i];
+    if (child.key === parent.key || (!parent.member.directory && child.key.startsWith(parent.key))) {
+      throw new Error(`${JSON.stringify(parent.member.name)}: ambiguous member path`);
+    }
+  }
   if (!entries.some(({ member }) => !member.directory)) throw new Error('ZIP contains no files');
   return entries.map(({ member }) => member);
 }
