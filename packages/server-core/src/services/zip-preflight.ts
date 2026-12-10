@@ -45,7 +45,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
   if (!Number.isSafeInteger(maxMembers) || maxMembers < 0 || count > maxMembers) {
     throw new Error(`ZIP member count limit (${maxMembers})`);
   }
-  const entries: Array<{ offset: number; member: ZipMemberMetadata }> = [];
+  const entries: Array<{ offset: number; descriptor: boolean; member: ZipMemberMetadata }> = [];
   let central = centralOffset;
   for (let i = 0; i < count; i++) {
     if (central + 46 > end || zip.readUInt32LE(central) !== 0x02014b50) {
@@ -69,9 +69,9 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
         name.replace(/\/$/, '').split('/').some(segment => !segment || segment === '.' || segment === '..')) {
       invalid('unsafe member path');
     }
-    // No descriptors, unsupported features or alternate pathname sources.
+    const descriptor = (flags & 0x8) !== 0;
     const method = zip.readUInt16LE(central + 10);
-    if (flags & ~0x800 || (method !== 0 && method !== 8) || zip.readUInt16LE(central + 6) > 20 ||
+    if (flags & ~0x808 || (method !== 0 && method !== 8) || zip.readUInt16LE(central + 6) > 20 ||
         zip.readUInt16LE(central + 34)) {
       throw new Error(`${JSON.stringify(name)}: unsupported ZIP member variant`);
     }
@@ -101,8 +101,10 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     if (zip.readUInt32LE(offset) !== 0x04034b50 ||
         zip.readUInt16LE(offset + 4) !== zip.readUInt16LE(central + 6) ||
         zip.readUInt16LE(offset + 6) !== flags || zip.readUInt16LE(offset + 8) !== method ||
-        zip.readUInt32LE(offset + 14) !== crc32 || zip.readUInt32LE(offset + 18) !== compressedSize ||
-        zip.readUInt32LE(offset + 22) !== expandedSize || zip.readUInt16LE(offset + 26) !== nameLength ||
+        zip.readUInt32LE(offset + 14) !== (descriptor ? 0 : crc32) ||
+        zip.readUInt32LE(offset + 18) !== (descriptor ? 0 : compressedSize) ||
+        zip.readUInt32LE(offset + 22) !== (descriptor ? 0 : expandedSize) ||
+        zip.readUInt16LE(offset + 26) !== nameLength ||
         !zip.subarray(offset + 30, localNameEnd).equals(rawName)) {
       if (zip.readUInt32LE(offset) === 0x04034b50 && (zip.readUInt16LE(offset + 6) & 0x41)) {
         invalid('encrypted ZIP member is unreadable');
@@ -110,15 +112,27 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
       invalid('local and central ZIP headers disagree');
     }
     checkIgnoredExtras(zip, localNameEnd, dataOffset, invalid);
-    entries.push({ offset, member: { name, method, directory, dataOffset, compressedSize, expandedSize, crc32 } });
+    entries.push({ offset, descriptor, member: { name, method, directory, dataOffset, compressedSize, expandedSize, crc32 } });
     central = recordEnd;
   }
   if (central !== end) throw new Error('Invalid ZIP central directory length');
   entries.sort((a, b) => a.offset - b.offset);
   let next = 0;
-  for (const { offset, member } of entries) {
+  for (const [i, { offset, descriptor, member }] of entries.entries()) {
     if (offset !== next) throw new Error(`${JSON.stringify(member.name)}: ZIP member ranges overlap or leave a gap`);
     next = member.dataOffset + member.compressedSize;
+    if (descriptor) {
+      // Only the space between the payload and the next record can hold a descriptor.
+      const boundary = entries[i + 1]?.offset ?? centralOffset;
+      const length = boundary - next;
+      if ((length !== 12 && length !== 16) || (length === 16 && zip.readUInt32LE(next) !== 0x08074b50) ||
+          zip.readUInt32LE(boundary - 12) !== member.crc32 ||
+          zip.readUInt32LE(boundary - 8) !== member.compressedSize ||
+          zip.readUInt32LE(boundary - 4) !== member.expandedSize) {
+        throw new Error(`${JSON.stringify(member.name)}: invalid classic ZIP data descriptor`);
+      }
+      next = boundary;
+    }
   }
   if (next !== centralOffset) throw new Error('Unexpected bytes before ZIP central directory');
   // A trailing slash puts equal paths and descendants next to their parent in lexical order.

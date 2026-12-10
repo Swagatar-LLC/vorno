@@ -82,7 +82,7 @@ test('returns non-empty stored and deflated payload ranges in physical order', (
 });
 
 test.each([
-  ['data descriptor', 8, 0x08, /unsupported ZIP member variant/],
+  ['inconsistent data descriptor flag', 8, 0x08, /local and central ZIP headers disagree/],
   ['compression method', 10, 12, /unsupported ZIP member variant/],
   ['version needed', 6, 45, /unsupported ZIP member variant/],
   ['truncated central extra field', 30, 1, /truncated ZIP central metadata/],
