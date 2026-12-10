@@ -17,6 +17,7 @@ related-plans:
   - PLAN-029-storage-provider-config-and-management-surfaces.md
   - PLAN-052-ship-upstream-pages-securely-in-vorno.md
   - PLAN-053-customize-workspace-navigation-after-pages.md
+  - PLAN-060-confine-server-zip-staging.md
 ---
 
 # Direction 4 — Dynamic Workspaces: the artifact plane and the surface plane
