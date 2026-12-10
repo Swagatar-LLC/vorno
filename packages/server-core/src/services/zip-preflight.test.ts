@@ -122,6 +122,35 @@ test('ignores a member comment without changing payload bounds', () => {
   expect(preflightZip(Buffer.concat([records, comment, end]))).toEqual(preflightZip(fixture));
 });
 
+function withLegacyUnixExtras(local: Buffer, central: Buffer) {
+  const header = Buffer.from(fixture.subarray(0, 38));
+  const directory = Buffer.from(fixture.subarray(38, -22));
+  const end = Buffer.from(fixture.subarray(-22));
+  header.writeUInt16LE(local.length, 28);
+  directory.writeUInt16LE(central.length, 30);
+  directory.writeUInt32LE(0x81a44000, 38);
+  end.writeUInt32LE(directory.length + central.length, 12);
+  end.writeUInt32LE(header.length + local.length, 16);
+  return Buffer.concat([header, local, directory, central, end]);
+}
+
+const legacyUnixLocal = Buffer.from('55580c00010000000200000003000400', 'hex');
+const legacyUnixCentral = Buffer.from('555808000100000002000000', 'hex');
+
+test('ignores fixed-width legacy Info-ZIP Unix metadata used by Finder', () => {
+  expect(preflightZip(withLegacyUnixExtras(legacyUnixLocal, legacyUnixCentral))).toEqual([
+    { ...preflightZip(fixture)[0], dataOffset: 38 + legacyUnixLocal.length },
+  ]);
+});
+
+test.each([
+  ['local field lacking UID/GID', legacyUnixCentral, legacyUnixCentral],
+  ['central field carrying UID/GID', legacyUnixLocal, legacyUnixLocal],
+  ['repeated local field', Buffer.concat([legacyUnixLocal, legacyUnixLocal]), legacyUnixCentral],
+] as const)('refuses unexpected legacy Info-ZIP Unix metadata: %s', (_label, local, central) => {
+  expect(() => preflightZip(withLegacyUnixExtras(local, central))).toThrow(/invalid legacy Info-ZIP Unix extra field/);
+});
+
 test('rejects a truncated archive', () => {
   expect(() => preflightZip(fixture.subarray(0, -1))).toThrow(/end record/);
 });

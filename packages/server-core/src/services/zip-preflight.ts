@@ -10,12 +10,22 @@ export interface ZipMemberMetadata {
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-function checkIgnoredExtras(zip: Buffer, start: number, end: number, invalid: (reason: string) => never) {
+function checkIgnoredExtras(zip: Buffer, start: number, end: number, header: 'local' | 'central', invalid: (reason: string) => never) {
+  let legacyUnixSeen = false;
   while (start < end) {
     if (end - start < 4) invalid('truncated ZIP extra field');
     const id = zip.readUInt16LE(start);
-    start += 4 + zip.readUInt16LE(start + 2);
+    const length = zip.readUInt16LE(start + 2);
+    start += 4 + length;
     if (start > end) invalid('truncated ZIP extra field');
+    if (id === 0x5855) {
+      // Legacy Info-ZIP Unix: two timestamps, with fixed-width UID/GID only in the local header.
+      if (legacyUnixSeen || length !== (header === 'local' ? 12 : 8)) {
+        invalid('invalid legacy Info-ZIP Unix extra field');
+      }
+      legacyUnixSeen = true;
+      continue;
+    }
     // Extended timestamps and Unix UID/GID are inert; never restore their values.
     if (id !== 0x5455 && id !== 0x7875) invalid('unsupported ZIP extra field');
   }
@@ -78,7 +88,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
     const extraEnd = nameEnd + zip.readUInt16LE(central + 30);
     const recordEnd = extraEnd + zip.readUInt16LE(central + 32);
     if (recordEnd > end) invalid('truncated ZIP central metadata');
-    checkIgnoredExtras(zip, nameEnd, extraEnd, invalid);
+    checkIgnoredExtras(zip, nameEnd, extraEnd, 'central', invalid);
     const directory = name.endsWith('/');
     const attrs = zip.readUInt32LE(central + 38);
     const type = (attrs >>> 16) & 0xf000;
@@ -111,7 +121,7 @@ export function preflightZip(zip: Buffer, maxMembers = 10_000): ZipMemberMetadat
       }
       invalid('local and central ZIP headers disagree');
     }
-    checkIgnoredExtras(zip, localNameEnd, dataOffset, invalid);
+    checkIgnoredExtras(zip, localNameEnd, dataOffset, 'local', invalid);
     entries.push({ offset, descriptor, member: { name, method, directory, dataOffset, compressedSize, expandedSize, crc32 } });
     central = recordEnd;
   }

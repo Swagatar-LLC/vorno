@@ -33,3 +33,9 @@ Preflight ZIPs from ordinary desktop and streaming tools without forcing users t
 ## Status log
 
 - 2026-12-09 — created in `planned/`.
+
+## Incremental Finder evidence
+
+- [zstream `compressed-OSX-Finder/archive.zip`](https://github.com/ananthakumaran/zstream/tree/65fe2b8641ff8b45557ddfe52be3e061796503bd/test/fixture/compressed-OSX-Finder), Git blob `7c73227795e2ac70730ef4cf2910790ac5bc2ba6`, SHA-256 `1a6c2c5105db3d4637775d31c686994bd7a458cd63e1c8ea826325aef41c6cf9`. Upstream identifies the producer as OS X Finder; OS/producer version is unknown. Fixture bytes were used from scratch, not vendored.
+- Preflight preserved `dir/`, `dir/fileInsideDir.txt`, and `file.txt`. Both files decoded byte-for-byte against the pinned upstream `inflated/` references. SHA-256: `084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0` and `cedb237d2be3f882aea94755c6c75c649fdb84bdbec82e363a0a1b6a53719644`, respectively.
+- This verifies the fixture, not all Finder versions or the full SUV. Legacy Info-ZIP Unix extra field `0x5855` is accepted once per header with exactly 12 bytes locally and 8 centrally. Timestamps and ownership are ignored; file attribute and extraction boundary checks are unchanged.
