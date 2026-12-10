@@ -84,7 +84,8 @@ test('returns non-empty stored and deflated payload ranges in physical order', (
 test.each([
   ['inconsistent data descriptor flag', 8, 0x08, /local and central ZIP headers disagree/],
   ['compression method', 10, 12, /unsupported ZIP member variant/],
-  ['version needed', 6, 45, /unsupported ZIP member variant/],
+  ['version needed', 6, 46, /unsupported ZIP member variant/],
+  ['unmatched ZIP64 version needed', 6, 45, /local and central ZIP headers disagree/],
   ['truncated central extra field', 30, 1, /truncated ZIP central metadata/],
   ['member start disk', 34, 1, /unsupported ZIP member variant/],
   ['creator host', 4, 0x0a14, /unsupported file attributes/],
