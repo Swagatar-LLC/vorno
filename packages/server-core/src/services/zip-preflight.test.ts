@@ -1,0 +1,165 @@
+import { expect, test } from 'bun:test';
+import { crc32, deflateRawSync } from 'node:zlib';
+import { checkZipRangeStart, fitsZipPayload, preflightZip } from './zip-preflight';
+
+test.each([
+  ['adjacent', 8, true],
+  ['overlap', 7, false],
+  ['gap', 9, false],
+] as const)('range contract: %s intervals', (_label, start, adjacent) => {
+  expect(checkZipRangeStart(start, 8)).toBe(adjacent);
+});
+
+test.each([
+  ['ends at the boundary', 4, true],
+  ['crosses the boundary', 5, false],
+] as const)('range contract: payload %s', (_label, length, fits) => {
+  expect(fitsZipPayload(8, length, 12)).toBe(fits);
+});
+
+// Classic, stored ZIP containing the single empty regular file note.txt.
+const fixture = Buffer.from('504b030414000000000000000000000000000000000000000000080000006e6f74652e747874504b0102140314000000000000000000000000000000000000000000080000000000000000000000a481000000006e6f74652e747874504b0506000000000100010036000000260000000000', 'hex');
+
+function classicZip(
+  members: ReadonlyArray<{ name: string; content?: string; method?: 0 | 8 }>,
+  reverseCentral = false,
+) {
+  const local: Buffer[] = [];
+  const central: Buffer[] = [];
+  let offset = 0;
+  for (const { name, content = '', method = 0 } of members) {
+    const filename = Buffer.from(name);
+    const expanded = Buffer.from(content);
+    const payload = method === 8 ? deflateRawSync(expanded) : expanded;
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(method, 8);
+    header.writeUInt32LE(crc32(expanded), 14);
+    header.writeUInt32LE(payload.length, 18);
+    header.writeUInt32LE(expanded.length, 22);
+    header.writeUInt16LE(filename.length, 26);
+    local.push(header, filename, payload);
+
+    const record = Buffer.alloc(46);
+    record.writeUInt32LE(0x02014b50);
+    record.writeUInt16LE(20, 4);
+    header.copy(record, 6, 4, 28);
+    record.writeUInt32LE(offset, 42);
+    central.push(Buffer.concat([record, filename]));
+    offset += header.length + filename.length + payload.length;
+  }
+  const directory = Buffer.concat(reverseCentral ? central.reverse() : central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(members.length, 8);
+  end.writeUInt16LE(members.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...local, directory, end]);
+}
+
+test.each([
+  ['duplicate files', ['note', 'note']],
+  ['duplicate directories', ['box/', 'box/', 'box/note']],
+  ['file then directory', ['box', 'box/']],
+  ['directory then file', ['box/', 'box']],
+  ['file then descendant', ['box', 'box-other', 'box/sub/note']],
+  ['descendant then file', ['box/sub/note', 'box-other', 'box']],
+] as const)('rejects ambiguous names: %s', (_label, names) => {
+  expect(() => preflightZip(classicZip(names.map(name => ({ name }))))).toThrow(/ambiguous member path/);
+});
+
+test('refuses DOS volume-label metadata', () => {
+  const zip = classicZip([{ name: 'label' }]);
+  const central = zip.readUInt32LE(zip.length - 6);
+  zip.writeUInt32LE(0x08, central + 38);
+  expect(() => preflightZip(zip)).toThrow(/unsupported file attributes/);
+});
+
+test('returns non-empty stored and deflated payload ranges in physical order', () => {
+  const stored = Buffer.from('hello');
+  const expanded = Buffer.from('world world world');
+  const deflated = deflateRawSync(expanded);
+  const zip = classicZip([
+    { name: 'box/a.txt', content: stored.toString() },
+    { name: 'box/' },
+    { name: 'box/b.txt', content: expanded.toString(), method: 8 },
+  ], true);
+  const members = preflightZip(zip);
+  expect(members).toEqual([
+    { name: 'box/a.txt', directory: false, method: 0, dataOffset: 39, compressedSize: stored.length, expandedSize: stored.length, crc32: crc32(stored) },
+    { name: 'box/', directory: true, method: 0, dataOffset: 78, compressedSize: 0, expandedSize: 0, crc32: 0 },
+    { name: 'box/b.txt', directory: false, method: 8, dataOffset: 117, compressedSize: deflated.length, expandedSize: expanded.length, crc32: crc32(expanded) },
+  ]);
+  expect(zip.subarray(39, 39 + stored.length)).toEqual(stored);
+  expect(zip.subarray(117, 117 + deflated.length)).toEqual(deflated);
+});
+
+test.each([
+  ['data descriptor', 8, 0x08, /unsupported ZIP member variant/],
+  ['compression method', 10, 12, /unsupported ZIP member variant/],
+  ['version needed', 6, 45, /unsupported ZIP member variant/],
+  ['central extra field', 30, 1, /unsupported ZIP member variant/],
+  ['member start disk', 34, 1, /unsupported ZIP member variant/],
+  ['creator host', 4, 0x0a14, /unsupported file attributes/],
+  ['DOS reparse point', 38, 0x400, /unsupported file attributes/],
+] as const)('refuses unsupported %s metadata', (_label, offset, value, error) => {
+  const zip = Buffer.from(fixture);
+  const central = zip.readUInt32LE(zip.length - 6);
+  zip.writeUInt16LE(value, central + offset);
+  expect(() => preflightZip(zip)).toThrow(error);
+});
+
+test.each([
+  ['multi-disk', 4, 1, /ZIP64, multi-disk/],
+  ['ZIP64 count marker', 10, 0xffff, /ZIP64, multi-disk/],
+  ['archive comment', 20, 1, /unsupported archive comment/],
+] as const)('refuses unsupported %s end metadata', (_label, offset, value, error) => {
+  const zip = Buffer.from(fixture);
+  const end = zip.length - 22;
+  if (offset === 10) zip.writeUInt16LE(value, end + 8);
+  zip.writeUInt16LE(value, end + offset);
+  expect(() => preflightZip(zip)).toThrow(error);
+});
+
+test('returns the validated data range and original name without extracting', () => {
+  expect(preflightZip(fixture)).toEqual([{ name: 'note.txt', method: 0, directory: false, dataOffset: 38, compressedSize: 0, expandedSize: 0, crc32: 0 }]);
+});
+
+test('rejects a truncated archive', () => {
+  expect(() => preflightZip(fixture.subarray(0, -1))).toThrow(/end record/);
+});
+
+test('rejects conflicting local and central metadata', () => {
+  const zip = Buffer.from(fixture);
+  zip[30] = 'N'.charCodeAt(0);
+  expect(() => preflightZip(zip)).toThrow(/note\.txt.*local and central/);
+});
+
+test.each(['/abs.txt', '../a.txt', 'C:/a.txt', 'nul\0.txt'])('refuses unsafe member path %j', (name) => {
+  const zip = Buffer.from(fixture);
+  zip.write(name, 30);
+  zip.write(name, 38 + 46);
+  expect(() => preflightZip(zip)).toThrow(`${JSON.stringify(name)}: unsafe member path`);
+});
+
+test('reports encryption as unreadable', () => {
+  const zip = Buffer.from(fixture);
+  zip.writeUInt16LE(1, 38 + 8);
+  expect(() => preflightZip(zip)).toThrow(/note\.txt.*encrypted.*unreadable/);
+});
+
+test('rejects Unix symbolic link metadata', () => {
+  const zip = Buffer.from(fixture);
+  zip.writeUInt16LE(0xa1ff, 38 + 40);
+  expect(() => preflightZip(zip)).toThrow(/note\.txt.*link or special file/);
+});
+
+test('rejects an empty ZIP', () => {
+  expect(() => preflightZip(Buffer.from('504b0506000000000000000000000000000000000000', 'hex'))).toThrow(/no files/);
+});
+
+test('rejects a member count above the caller’s limit before scanning', () => {
+  expect(() => preflightZip(fixture, 0)).toThrow(/member count limit/);
+});
