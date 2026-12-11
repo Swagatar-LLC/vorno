@@ -6380,7 +6380,7 @@ export class SessionManager implements ISessionManager {
               const instanceId = await resolveSessionBrowserInstance('browser_evaluate')
               return bpm.evaluate(instanceId, expression)
             },
-            focusWindow: async (targetInstanceId) => {
+            focusWindow: async (targetInstanceId, options) => {
               const windows = await listSessionWindows()
               if (windows.length === 0) {
                 throw new Error('No browser windows available to focus. Use "open" first.')
@@ -6406,7 +6406,9 @@ export class SessionManager implements ISessionManager {
                 bpm.bindSession(target.id, sid, { workspaceId })
               }
 
-              bpm.focus(target.id)
+              // The agent's `focus` only moves where its commands go. A window comes on screen
+              // when the agent asks for that (`reveal`), and then without keyboard focus.
+              bpm.focus(target.id, { show: options?.reveal ? 'inactive' : 'none' })
               const focused = await bpm.getInstanceAsync(target.id)
               return {
                 instanceId: target.id,

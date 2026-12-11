@@ -147,6 +147,9 @@ function createMockWindow(opts?: { width?: number; height?: number; minWidth?: n
     show: mock(() => {}),
     showInactive: mock(() => {}),
     moveTop: mock(() => {}),
+    isFocused: mock(() => false),
+    isVisible: mock(() => false), // windows are created hidden
+    setParentWindow: mock((_parent: any) => {}),
     getOpacity: mock(() => 1),
     setOpacity: mock((_opacity: number) => {}),
     getBounds: mock(() => ({ x: 40, y: 60, width: contentWidth, height: contentHeight })),
@@ -2386,6 +2389,137 @@ describe('BrowserPaneManager page pop-ups as child instances', () => {
     const opener = (manager as any).instances.get(openerId)
     const popupInstance = (manager as any).instances.get(popupId)
     expect(popupInstance.partition).toBe(opener.partition)
+  })
+
+  // CBR-372 (2026-12-10): browser windows came on screen and took keyboard focus while an agent
+  // browsed in the background. Reproduced in Electron 39.2.7: a pop-up created visible, or shown
+  // while it is a child of a hidden window, puts that hidden window on screen with it.
+  describe('background work stays off screen', () => {
+    const openHandlerOf = (instance: any) => instance.pageWebContents.setWindowOpenHandler.mock.calls[0][0]
+    const markReady = (instance: any) => {
+      instance.toolbarView.webContents.getURL = mock(() => 'file:///mock/renderer/browser-toolbar.html')
+      instance.toolbarView.webContents._emit('did-finish-load')
+    }
+
+    it('creates every pop-up hidden and without a native parent', () => {
+      const openerId = manager.createForSession('sess-a')
+      const opener = (manager as any).instances.get(openerId)
+      const result = openHandlerOf(opener)({ url: 'https://example.com/viewer', disposition: 'new-window', frameName: 'View_DocImage' })
+
+      expect(result.action).toBe('allow')
+      expect(result.overrideBrowserWindowOptions.show).toBe(false)
+      expect('parent' in result.overrideBrowserWindowOptions).toBe(false)
+    })
+
+    it('keeps the pop-up of a hidden opener hidden', () => {
+      const openerId = manager.createForSession('sess-a')
+      const { popupWindow, popupId } = openPopupFrom(openerId)
+
+      expect(popupWindow.show).not.toHaveBeenCalled()
+      expect(popupWindow.showInactive).not.toHaveBeenCalled()
+      expect(popupWindow.setParentWindow).not.toHaveBeenCalled()
+      expect(manager.listInstances().find((w) => w.id === popupId)!.isVisible).toBe(false)
+    })
+
+    it('shows a sign-in pop-up of a hidden opener without keyboard focus', () => {
+      const openerId = manager.createForSession('sess-a')
+      const { popupWindow, popupId } = openPopupFrom(openerId, 'https://accounts.google.com/o/oauth2/v2/auth')
+
+      expect(popupWindow.showInactive).toHaveBeenCalledTimes(1)
+      expect(popupWindow.show).not.toHaveBeenCalled()
+      expect(popupWindow.focus).not.toHaveBeenCalled()
+      expect(popupWindow.setParentWindow).not.toHaveBeenCalled()
+      expect(manager.listInstances().find((w) => w.id === popupId)!.isVisible).toBe(true)
+    })
+
+    it('shows the pop-up of a visible opener, focused only when the user is in the opener', () => {
+      const openerId = manager.createInstance('user-window')
+      const opener = (manager as any).instances.get(openerId)
+      opener.isVisible = true
+
+      const background = openPopupFrom(openerId, 'https://example.com/one')
+      expect(background.popupWindow.showInactive).toHaveBeenCalledTimes(1)
+      expect(background.popupWindow.show).not.toHaveBeenCalled()
+      expect(background.popupWindow.setParentWindow).toHaveBeenCalledWith(opener.window)
+
+      opener.window.isFocused = mock(() => true)
+      const foreground = openPopupFrom(openerId, 'https://example.com/two')
+      expect(foreground.popupWindow.show).toHaveBeenCalledTimes(1)
+    })
+
+    it('moves the command target without showing a window when asked not to show', () => {
+      const openerId = manager.createForSession('sess-a')
+      const { popupWindow, popupId } = openPopupFrom(openerId)
+      const opener = (manager as any).instances.get(openerId)
+
+      manager.focus(popupId, { show: 'none' })
+      expect(manager.createForSession('sess-a')).toBe(popupId)
+      manager.focus(openerId, { show: 'none' })
+      expect(manager.createForSession('sess-a')).toBe(openerId)
+
+      for (const window of [popupWindow, opener.window]) {
+        expect(window.show).not.toHaveBeenCalled()
+        expect(window.showInactive).not.toHaveBeenCalled()
+        expect(window.focus).not.toHaveBeenCalled()
+      }
+      expect(opener.pendingShowOnReady).toBe(false)
+    })
+
+    it("shows an agent's foreground open without keyboard focus", () => {
+      const openerId = manager.focusBoundForSession('sess-a')
+      const opener = (manager as any).instances.get(openerId)
+      markReady(opener)
+
+      expect(opener.window.showInactive).toHaveBeenCalledTimes(1)
+      expect(opener.window.show).not.toHaveBeenCalled()
+      expect(opener.window.focus).not.toHaveBeenCalled()
+      expect(opener.isVisible).toBe(true)
+
+      // Already on screen: a second foreground open leaves it where it is.
+      manager.focusBoundForSession('sess-a')
+      expect(opener.window.showInactive).toHaveBeenCalledTimes(1)
+      expect(opener.window.focus).not.toHaveBeenCalled()
+    })
+
+    it("gives the user's own focus request keyboard focus, also over a waiting agent request", () => {
+      const openerId = manager.focusBoundForSession('sess-a')
+      const opener = (manager as any).instances.get(openerId)
+      manager.focus(openerId) // the user clicks the window's tab before the toolbar is ready
+      markReady(opener)
+
+      expect(opener.window.show).toHaveBeenCalledTimes(1)
+      expect(opener.window.focus).toHaveBeenCalledTimes(1)
+      expect(opener.window.showInactive).not.toHaveBeenCalled()
+    })
+
+    it('never gives a remote agent keyboard focus', async () => {
+      const request = (method: string, args: unknown[]) => (manager as any).dispatchCapability({
+        v: 1, method, args, sessionId: 'remote-sess', workspaceId: 'ws-remote',
+      })
+      const openerId = await request('createForSession', ['remote-sess', { show: false }])
+      const opener = (manager as any).instances.get(openerId)
+      markReady(opener)
+
+      await request('focus', [openerId, { show: 'none' }])
+      expect(opener.window.showInactive).not.toHaveBeenCalled()
+      // A caller that predates the option still gets the window, without focus.
+      await request('focus', [openerId])
+      expect(opener.window.showInactive).toHaveBeenCalledTimes(1)
+      expect(opener.window.show).not.toHaveBeenCalled()
+      expect(opener.window.focus).not.toHaveBeenCalled()
+    })
+
+    it('cuts a pop-up loose from its hidden opener before showing it', () => {
+      const openerId = manager.createInstance('user-window')
+      const opener = (manager as any).instances.get(openerId)
+      opener.isVisible = true
+      const { popupWindow, popupId } = openPopupFrom(openerId)
+      popupWindow.hide()
+      opener.isVisible = false
+
+      manager.focus(popupId)
+      expect(popupWindow.setParentWindow.mock.calls).toEqual([[opener.window], [null]])
+    })
   })
 
   it('targets the pop-up after focus and returns to the opener on focus or close', async () => {

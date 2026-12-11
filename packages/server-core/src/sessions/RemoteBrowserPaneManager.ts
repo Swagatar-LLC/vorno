@@ -200,8 +200,8 @@ export class RemoteBrowserPaneManager implements IBrowserPaneManager {
     this.invokeSync('bindSession', [id, sessionId])
   }
 
-  focus(id: string): void {
-    this.invokeSync('focus', [id])
+  focus(id: string, options?: { show?: 'focused' | 'inactive' | 'none' }): void {
+    this.invokeSync('focus', options ? [id, options] : [id])
   }
 
   destroyInstance(id: string): void {

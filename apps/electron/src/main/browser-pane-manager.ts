@@ -76,6 +76,9 @@ function originOf(url: string): string {
   }
 }
 
+/** How `focus()` puts a window on screen. */
+export type BrowserFocusShow = 'focused' | 'inactive' | 'none'
+
 const SIGN_IN_HOSTS = /(^|\.)(accounts\.google\.com|login\.microsoftonline\.com|login\.live\.com|appleid\.apple\.com|github\.com|auth0\.com|okta\.com|onelogin\.com|amazoncognito\.com|slack\.com)$/i
 const SIGN_IN_PATH = /(^|\/)(__\/auth|oauth2?|auth|authorize|login|signin|sign-in|sso)(\/|$)/i
 
@@ -315,6 +318,8 @@ interface BrowserInstance {
   toolbarMenuOverlayActive: boolean
   showOnCreate: boolean
   pendingShowOnReady: boolean
+  /** The deferred show is an agent's: on screen without keyboard focus. */
+  pendingShowInactive: boolean
   pendingShowToken: number
   lastAction: LastBrowserAction | null
   agentControl: AgentControlState | null
@@ -674,6 +679,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       toolbarMenuOverlayActive: false,
       showOnCreate: shouldShow,
       pendingShowOnReady: false,
+      pendingShowInactive: false,
       pendingShowToken: 0,
       lastAction: null,
       agentControl: null,
@@ -1036,7 +1042,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     instance.pageWebContents.stop()
   }
 
-  focus(id: string): void {
+  /**
+   * Make a window the command target and put it on screen. `show` says how:
+   * - `focused` (default): the user asked for it, so it takes keyboard focus.
+   * - `inactive`: an agent asked for it, so it comes on screen without taking
+   *   keyboard focus from whatever the user is working in.
+   * - `none`: only the command target moves; a hidden window stays hidden.
+   */
+  focus(id: string, options?: { show?: BrowserFocusShow }): void {
     const instance = this.instances.get(id)
     if (!instance) return
 
@@ -1048,22 +1061,61 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     const root = this.rootInstanceOf(instance)
     root.activePopupId = root === instance ? null : instance.id
 
-    // If toolbar hasn't painted yet, defer showing until markToolbarReady runs.
-    // Token guard prevents stale deferred focus from showing after hide/destroy.
-    if (!instance.toolbarReady) {
-      if (instance.pendingShowOnReady) return
-      instance.pendingShowOnReady = true
-      const token = ++instance.pendingShowToken
-      mainLog.info(`[browser-pane] focus deferred until ready id=${instance.id} token=${token}`)
+    const show = options?.show ?? 'focused'
+    if (show === 'none') {
+      this.emitStateChange(instance)
       return
     }
 
-    if (win.isMinimized()) win.restore()
-    win.show()
-    win.focus()
+    // If toolbar hasn't painted yet, defer showing until markToolbarReady runs.
+    // Token guard prevents stale deferred focus from showing after hide/destroy.
+    if (!instance.toolbarReady) {
+      if (instance.pendingShowOnReady) {
+        // The user's request outranks an agent's that is still waiting.
+        if (show === 'focused') instance.pendingShowInactive = false
+        return
+      }
+      instance.pendingShowOnReady = true
+      instance.pendingShowInactive = show === 'inactive'
+      const token = ++instance.pendingShowToken
+      mainLog.info(`[browser-pane] focus deferred until ready id=${instance.id} token=${token} show=${show}`)
+      return
+    }
 
-    instance.isVisible = true
+    this.showWindow(instance, show)
     this.emitStateChange(instance)
+  }
+
+  /** Put a window on screen, with keyboard focus (`focused`) or without it (`inactive`). */
+  private showWindow(instance: BrowserInstance, show: 'focused' | 'inactive'): void {
+    const win = instance.window
+    this.detachFromHiddenOpener(instance)
+    if (show === 'focused') {
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+    } else {
+      // A window the user minimized, or one already on screen, is left where it is.
+      if (win.isMinimized() || instance.isVisible) return
+      win.showInactive()
+    }
+    instance.isVisible = true
+  }
+
+  /**
+   * Showing a child window puts its hidden parent on screen with it, even when the child is shown
+   * transparent for a capture. So a pop-up is tied to its opener's window only while the opener
+   * is visible, and is cut loose before it is shown on its own.
+   */
+  private detachFromHiddenOpener(instance: BrowserInstance): void {
+    if (!instance.parentInstanceId) return
+    const opener = this.instances.get(instance.parentInstanceId)
+    if (opener?.isVisible && !opener.window.isDestroyed()) return
+    try {
+      if (!instance.window.isDestroyed()) instance.window.setParentWindow(null)
+    } catch {
+      // closing
+    }
   }
 
   hide(id: string): void {
@@ -1083,6 +1135,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // Cancel any deferred show request queued before toolbar was ready.
     if (instance.pendingShowOnReady) {
       instance.pendingShowOnReady = false
+      instance.pendingShowInactive = false
       instance.pendingShowToken += 1
     }
 
@@ -1670,6 +1723,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
             window.restore()
           }
           // A hidden page has no surface to copy, so it must be on screen for a moment.
+          this.detachFromHiddenOpener(instance)
           undoReveal = this.revealInvisiblyForCapture(window)
           instance.isVisible = true
           this.emitStateChange(instance)
@@ -1721,7 +1775,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (sawDisplaySurfaceUnavailable) {
       throw new Error(
         `Failed to capture ${options.errorPrefix}: current display surface is unavailable. `
-        + `Try focusing the browser window first ("focus ${instance.id}" or "open --foreground") and retry.`
+        + `Try showing the browser window first ("open --foreground") and retry.`
       )
     }
 
@@ -2313,7 +2367,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       // Commands go to the pop-up the session focused, if any.
       const target = instance ? this.resolveCommandTarget(instance).id : existing
       if (options?.show) {
-        this.focus(target)
+        this.focus(target, { show: 'inactive' })
       }
       return target
     }
@@ -2329,7 +2383,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         this.bindSession(reusable.id, sessionId, { workspaceId })
         const target = this.resolveCommandTarget(reusable).id
         if (options?.show) {
-          this.focus(target)
+          this.focus(target, { show: 'inactive' })
         }
         mainLog.info(
           reclaimedOwn
@@ -2349,8 +2403,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   focusBoundForSession(sessionId: string, options?: { workspaceId?: string | null }): string {
+    // An agent's foreground open: on screen, without taking the user's keyboard focus.
     const id = this.createForSession(sessionId, { show: true, workspaceId: options?.workspaceId })
-    this.focus(id)
+    this.focus(id, { show: 'inactive' })
     return id
   }
 
@@ -3170,7 +3225,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           allowReuseManual: false,
           workspaceId: req.workspaceId,
         })
-        this.focus(id)
+        this.focus(id, { show: 'inactive' })
         return id
       }
       case 'destroyForSession':
@@ -3222,9 +3277,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         return undefined
       }
       case 'focus': {
-        const [instanceId] = args as [string]
+        // Always an agent's request, so never keyboard focus. A caller that predates the
+        // option sends none and gets the window shown without focus.
+        const [instanceId, options] = args as [string, { show?: BrowserFocusShow } | undefined]
         this.requireOwnedInstance(instanceId, ownerKey)
-        this.focus(instanceId)
+        this.focus(instanceId, { show: options?.show === 'none' ? 'none' : 'inactive' })
         return undefined
       }
       case 'hide': {
@@ -3394,16 +3451,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (!shouldShowNow) return
 
     const tokenAtReady = instance.pendingShowToken
+    // A deferred focus() says how to show; otherwise a window an agent's session created shows
+    // without keyboard focus, and one the user created takes it.
+    const inactive = instance.pendingShowOnReady ? instance.pendingShowInactive : instance.ownerType === 'session'
     instance.pendingShowOnReady = false
+    instance.pendingShowInactive = false
 
     if (instance.window.isDestroyed()) return
     if (instance.pendingShowToken !== tokenAtReady) return
 
-    instance.window.show()
-    instance.window.focus()
-    instance.isVisible = true
+    this.showWindow(instance, inactive ? 'inactive' : 'focused')
     this.emitStateChange(instance)
-
   }
 
   // ---------------------------------------------------------------------------
@@ -3682,12 +3740,45 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
 
     const popup = this.createPopupInstance(parentInstance, popupWindow, initialUrl)
-    mainLog.info(`[browser-pane] popup created id=${popup.id} parent=${parentInstance.id} popupWebContentsId=${popupWcId} owner=${popup.ownerSessionId ?? 'none'} url=${initialUrl}`)
+    const shown = this.presentNewPopup(parentInstance, popup, initialUrl)
+    mainLog.info(`[browser-pane] popup created id=${popup.id} parent=${parentInstance.id} popupWebContentsId=${popupWcId} owner=${popup.ownerSessionId ?? 'none'} shown=${shown} url=${initialUrl}`)
 
     popupWindow.on('closed', () => {
       this.unregisterPopupWindow(popupWindow, 'closed')
       this.finalizeDestroyedInstance(popup, 'closed')
     })
+  }
+
+  /**
+   * Decide whether a new pop-up, which is created hidden, comes on screen. It follows its opener:
+   * - opener hidden (an agent is working in the background): the pop-up stays hidden, unless it
+   *   is a sign-in window, which needs the user and is shown without keyboard focus;
+   * - opener visible and focused (the user is in it): shown and focused, as in any browser;
+   * - opener visible but not focused: shown without taking keyboard focus.
+   */
+  private presentNewPopup(opener: BrowserInstance, popup: BrowserInstance, url: string): 'focused' | 'inactive' | 'hidden' {
+    const window = popup.window
+    if (window.isDestroyed()) return 'hidden'
+    try {
+      if (!opener.isVisible) {
+        if (!isSignInPopupUrl(url)) return 'hidden'
+        window.showInactive()
+        popup.isVisible = true
+        this.emitStateChange(popup)
+        return 'inactive'
+      }
+      // Above its opener, like a browser's pop-up. Safe while the opener is on screen.
+      if (!opener.window.isDestroyed()) window.setParentWindow(opener.window)
+      const focused = !opener.window.isDestroyed() && opener.window.isFocused()
+      if (focused) window.show()
+      else window.showInactive()
+      popup.isVisible = true
+      this.emitStateChange(popup)
+      return focused ? 'focused' : 'inactive'
+    } catch (error) {
+      mainLog.warn(`[browser-pane] popup present failed id=${popup.id}: ${(error as Error)?.message ?? error}`)
+      return 'hidden'
+    }
   }
 
   /**
@@ -3735,6 +3826,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       toolbarMenuOverlayActive: false,
       showOnCreate: false,
       pendingShowOnReady: false,
+      pendingShowInactive: false,
       pendingShowToken: 0,
       lastAction: null,
       agentControl: null,
@@ -4474,9 +4566,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           height: 720,
           minWidth: 420,
           minHeight: 520,
-          show: true,
+          // Created hidden and without a native parent; presentNewPopup decides whether it shows.
+          // A pop-up created visible, or as a child, pulls a hidden opener on screen and
+          // activates the app over whatever the user is working in.
+          show: false,
           autoHideMenuBar: true,
-          parent: instance.window,
           modal: false,
           webPreferences: {
             // Popups (OAuth flows etc.) must share the opener's storage
