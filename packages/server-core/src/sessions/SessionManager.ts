@@ -6386,9 +6386,16 @@ export class SessionManager implements ISessionManager {
                 throw new Error('No browser windows available to focus. Use "open" first.')
               }
 
+              const root = windows.find(w => !w.parentInstanceId && (w.boundSessionId === sid || w.ownerSessionId === sid))
+              // Showing the window with no id shows the one commands act on: the pop-up the
+              // session selected, if any. A verification check in a hidden pop-up is otherwise
+              // never seen. Without `reveal`, no id still returns to the main window.
+              const selectedPopup = options?.reveal && root?.activePopupId
+                ? windows.find(w => w.id === root.activePopupId && w.parentInstanceId)
+                : undefined
               const target = targetInstanceId
                 ? windows.find(w => w.id === targetInstanceId)
-                : windows.find(w => !w.parentInstanceId && (w.boundSessionId === sid || w.ownerSessionId === sid))
+                : selectedPopup ?? root
 
               if (!target) {
                 if (targetInstanceId) {
