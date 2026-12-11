@@ -9,6 +9,7 @@ updated: 2026-12-09
 related: []
 related-suvs:
   - SUV-0081-preflight-classic-zip-metadata-before-decoding.md
+  - SUV-0082-decode-preflighted-classic-zip-members.md
 blocked-by: []
 ---
 

@@ -36,6 +36,7 @@
   "devDependencies": {
     "typescript": "^5.8.2",
     "@types/heic-convert": "^2.1.1",
-    "@types/node": "^22.0.0"
+    "@types/node": "^22.0.0",
+    "fflate": "0.8.2"
   }
 }
