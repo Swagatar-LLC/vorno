@@ -24,7 +24,7 @@ test('stages three leaf files with exact bytes and ancestry, not their ZIP conta
   expect(members).toHaveLength(expected.length);
   for (const [i, [originalPath, archivePath, content]] of expected.entries()) {
     const member = members[i];
-    expect(member).toEqual({ originalPath, archivePath, storedPath: `member-${i + 1}`, size: Buffer.byteLength(content), sha256: sha256(content) });
+    expect(member).toEqual({ originalPath, archivePath: [...archivePath], storedPath: `member-${i + 1}`, size: Buffer.byteLength(content), sha256: sha256(content) });
     expect(readFileSync(join(stagingPath, member.storedPath), 'utf8')).toBe(content);
     expect(statSync(join(stagingPath, member.storedPath)).mode & 0o777).toBe(0o600);
   }
