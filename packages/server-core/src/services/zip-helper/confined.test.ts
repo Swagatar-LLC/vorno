@@ -137,6 +137,40 @@ nativeTest('a helper that never replies is killed at the time limit and its part
   expect(readdirSync(parent)).toEqual([]);
 });
 
+nativeTest('a shared total-byte budget exhausted across members is refused as that limit', async () => {
+  const { dir, parent } = project();
+  const input = join(dir, 'budget.zip');
+  writeFileSync(input, zip({ 'a.txt': strToU8('aaaa'), 'b.txt': strToU8('bbbb') }));
+  const result = await runConfinedZipStaging({ input, archiveName: 'budget.zip', stagingParent: parent, runtime, limits: { totalBytes: 6 } });
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  expect(result.refusal.code).toBe('limit');
+  expect(result.refusal.limit?.name).toBe('totalBytes');
+  expect(readdirSync(parent)).toEqual([]);
+});
+
+nativeTest('a malformed helper reply is refused as a helper failure and the stage removed', async () => {
+  const nullDir = join(root, 'null-reply');
+  mkdirSync(nullDir);
+  const bad = { bun: process.execPath, helper: await buildZipHelper(nullDir, join(import.meta.dir, '__fixtures__', 'null-reply.ts')) };
+  const { dir, parent } = project();
+  const input = join(dir, 'packet.zip');
+  writeFileSync(input, zip({ 'a.txt': strToU8('alpha') }));
+  const result = await runConfinedZipStaging({ input, archiveName: 'packet.zip', stagingParent: parent, runtime: bad });
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.refusal.code).toBe('helper_failed');
+  expect(readdirSync(parent)).toEqual([]);
+});
+
+test('setup failures return a typed refusal instead of throwing', async () => {
+  const { dir } = project();
+  const input = join(dir, 'packet.zip');
+  writeFileSync(input, zip({ 'a.txt': strToU8('alpha') }));
+  const result = await runConfinedZipStaging({ input, archiveName: 'packet.zip', stagingParent: join(dir, 'missing'), runtime });
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.refusal.code).toBe('helper_failed');
+});
+
 test('without a sandbox backend the ZIP is not expanded and the person is told', async () => {
   const { dir, parent } = project();
   const input = join(dir, 'packet.zip');

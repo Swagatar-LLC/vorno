@@ -109,13 +109,17 @@ export async function runConfinedZipStaging(request: ConfinedZipRequest): Promis
     helper = realpathSync(request.runtime.helper);
     input = realpathSync(request.input);
     parent = realpathSync(request.stagingParent);
+    if (readdirSync(dirname(helper)).length !== 1) return refuse('helper is not alone in its directory', 'helper_failed');
+    if (!statSync(input).isFile()) return refuse('input is not a regular file', 'invalid');
   } catch (error) {
     return refuse(`helper setup failed (${(error as NodeJS.ErrnoException).code ?? 'error'})`, 'helper_failed');
   }
-  if (readdirSync(dirname(helper)).length !== 1) return refuse('helper is not alone in its directory', 'helper_failed');
-  if (!statSync(input).isFile()) return refuse('input is not a regular file', 'invalid');
-
-  const stage = mkdtempSync(join(parent, 'zip-'));
+  let stage: string;
+  try {
+    stage = mkdtempSync(join(parent, 'zip-'));
+  } catch (error) {
+    return refuse(`staging directory could not be created (${(error as NodeJS.ErrnoException).code ?? 'error'})`, 'helper_failed');
+  }
   const blocks = Math.ceil((limits.memberBytes + 1) / 512);
   const cpuSeconds = Math.ceil((request.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000);
   const helperArgs = [helper, platform === 'darwin' ? 'darwin' : 'linux', input, stage, JSON.stringify(limits)];
@@ -197,12 +201,14 @@ function runHelper(
       }
       let reply: { ok: boolean; members?: StagedMember[]; detail?: string };
       try {
-        reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('reply is not an object');
+        reply = parsed as typeof reply;
       } catch {
         const stderr = Buffer.concat(errChunks).toString('utf8').trim().split('\n').pop() ?? '';
         return resolve(refuse(`helper exited (${signal ?? code})${stderr ? `: ${stderr.slice(0, 300)}` : ''}`, 'helper_failed'));
       }
-      if (code !== 0 || !reply.ok) {
+      if (code !== 0 || reply.ok !== true) {
         return resolve(refuse(typeof reply.detail === 'string' ? reply.detail.slice(0, 2000) : `helper exited (${signal ?? code})`));
       }
       verifyStage(stage, reply.members ?? []).then(valid => resolve(valid

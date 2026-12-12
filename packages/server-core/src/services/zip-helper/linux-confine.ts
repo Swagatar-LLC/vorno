@@ -137,8 +137,9 @@ export function confineLauncher(paths: LauncherPaths): { landlockAbi: number } {
   const a = arch();
   const c = libc();
   const abi = Number(c.syscall(NR.landlockCreate, 0, 0, 1, 0));
-  if (abi < 1) throw new ConfinementUnavailable('Landlock is unavailable');
-  const handled = FS.v1 | (abi >= 2 ? FS.refer : 0) | (abi >= 3 ? FS.truncate : 0) | (abi >= 5 ? FS.ioctlDev : 0);
+  // ABI 3 is the first that controls truncate(2); without it a path outside the stage could be truncated.
+  if (abi < 3) throw new ConfinementUnavailable(`Landlock ABI ${abi} is too old (need 3, Linux 6.2+)`);
+  const handled = FS.v1 | FS.refer | FS.truncate | (abi >= 5 ? FS.ioctlDev : 0);
   const attr = Buffer.alloc(24);
   attr.writeBigUInt64LE(BigInt(handled), 0);
   if (abi >= 4) attr.writeBigUInt64LE(3n, 8); // BIND_TCP | CONNECT_TCP, no rules
@@ -154,7 +155,7 @@ export function confineLauncher(paths: LauncherPaths): { landlockAbi: number } {
   addPathRule(c, ruleset, '/dev/urandom', FS.readFile);
   for (const dir of LIBRARY_DIRS) if (existsSync(dir)) addPathRule(c, ruleset, dir, FS.readFile | FS.readDir | FS.execute);
   if (existsSync(LOADER_CACHE)) addPathRule(c, ruleset, LOADER_CACHE, FS.readFile);
-  addPathRule(c, ruleset, paths.stage, FS.writeFile | FS.readFile | FS.removeFile | FS.makeReg | (abi >= 3 ? FS.truncate : 0));
+  addPathRule(c, ruleset, paths.stage, FS.writeFile | FS.readFile | FS.removeFile | FS.makeReg | FS.truncate);
   if (c.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) !== 0) throw new ConfinementUnavailable('no_new_privs failed');
   if (Number(c.syscall(NR.landlockRestrict, ruleset, 0, 0, 0)) !== 0) throw new ConfinementUnavailable('Landlock restrict failed');
   const { filter, prog } = program([

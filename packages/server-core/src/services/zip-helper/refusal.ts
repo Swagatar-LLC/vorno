@@ -24,7 +24,7 @@ export interface ZipRefusal {
 const limitPatterns: [RegExp, string][] = [
   [/ZIP depth limit \((\d+)\)/, 'depth'],
   [/count limit \((\d+)\)/, 'members'],
-  [/total byte limit \((\d+)\)/, 'totalBytes'],
+  [/total byte limit \((\d+)(?: remaining)?\)/, 'totalBytes'],
   [/member byte limit \((\d+)\)/, 'memberBytes'],
   [/input byte limit \((\d+)\)/, 'inputBytes'],
   [/ratio limit \((\d+)\)/, 'ratio'],
