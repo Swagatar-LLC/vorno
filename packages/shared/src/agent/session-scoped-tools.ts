@@ -39,6 +39,7 @@ import { createSpawnSessionTool, type SpawnSessionFn } from './spawn-session-too
 import { createBrowserTools, type BrowserPaneFns } from './browser-tools.ts';
 import { FEATURE_FLAGS } from '../feature-flags.ts';
 import { isPagesEnabled } from '../pages/capability.ts';
+import { isZipStagingEnabled } from '../workspaces/zip-staging-capability.ts';
 import { getBrowserToolEnabled } from '../config/storage.ts';
 import { isDecisionFeatureActive } from '../decisions/resolve.ts';
 
@@ -285,6 +286,7 @@ export function getSessionScopedTools(
       // `decide` is advertised only while the decision layer is on; the tool list
       // is built per agent, so toggling the setting applies to new sessions.
       includeDecide: isDecisionFeatureActive('decideTool'),
+      includeExpandZip: isZipStagingEnabled(workspaceRootPath),
       // Users with external browser tools (Playwright, Puppeteer, etc.) can disable the built-in one.
       includeBrowser: getBrowserToolEnabled(),
       ...profileOptions,

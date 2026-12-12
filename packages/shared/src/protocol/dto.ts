@@ -680,7 +680,7 @@ export interface DirectoryListingResult {
 // ---------------------------------------------------------------------------
 
 export interface FileAttachment {
-  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown'
+  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'archive' | 'unknown'
   path: string
   name: string
   mimeType: string

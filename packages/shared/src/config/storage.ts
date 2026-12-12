@@ -1296,7 +1296,7 @@ export function clearWorkspacePlan(workspaceId: string): void {
 const DRAFTS_FILE = join(CONFIG_DIR, 'drafts.json');
 
 export interface DraftAttachmentContent {
-  type: 'image' | 'pdf' | 'text' | 'office' | 'audio' | 'unknown';
+  type: 'image' | 'pdf' | 'text' | 'office' | 'audio' | 'archive' | 'unknown';
   mimeType: string;
   size: number;
   base64?: string;

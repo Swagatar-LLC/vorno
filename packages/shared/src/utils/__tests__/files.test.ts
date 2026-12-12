@@ -98,3 +98,11 @@ describe('readFileAttachment — audio fixture', () => {
     expect(att?.base64).toBeUndefined()
   })
 })
+
+describe('getFileType — ZIP archives (PLAN-060)', () => {
+  test('classifies .zip as archive, never text', () => {
+    expect(getFileType('packet.zip')).toBe('archive')
+    expect(getFileType('PACKET.ZIP')).toBe('archive')
+    expect(getMimeType('packet.zip')).toBe('application/zip')
+  })
+})

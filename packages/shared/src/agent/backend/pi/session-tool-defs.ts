@@ -12,6 +12,7 @@ import {
 } from '@craft-agent/session-tools-core';
 import { FEATURE_FLAGS } from '../../../feature-flags.ts';
 import { isPagesEnabled } from '../../../pages/capability.ts';
+import { isZipStagingEnabled } from '../../../workspaces/zip-staging-capability.ts';
 import { DOC_REFS } from '../../../docs/index.ts';
 import { isDecisionFeatureActive } from '../../../decisions/resolve.ts';
 import { getBrowserToolEnabled } from '../../../config/storage.ts';
@@ -40,6 +41,7 @@ export function getSessionToolProxyDefs(
     // only while the decision layer is on, `browser_tool` only while the built-in
     // browser is enabled.
     includeDecide: isDecisionFeatureActive('decideTool'),
+    includeExpandZip: isZipStagingEnabled(workspaceRootPath),
     includeBrowser: getBrowserToolEnabled(),
   });
 }

@@ -175,6 +175,14 @@ export function attachSessionSelfManagementBindings(
     enumerable: true,
   });
 
+  Object.defineProperty(context, 'expandZip', {
+    get() {
+      return getSessionScopedToolCallbacks(sessionId)?.expandZip;
+    },
+    configurable: true,
+    enumerable: true,
+  });
+
   Object.defineProperty(context, 'prWatch', {
     get() {
       return getSessionScopedToolCallbacks(sessionId)?.prWatch;

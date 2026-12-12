@@ -398,6 +398,13 @@ export interface SessionToolContext {
    */
   decide?: DecisionToolCallbacks;
 
+  /**
+   * Stage a ZIP through the server's OS-confined helper (PLAN-060). The server
+   * chooses the staging folder beneath the session's project folder and only
+   * accepts files in the session's attachments or project folder.
+   */
+  expandZip?: (path: string) => Promise<ExpandZipToolResult>;
+
   // ============================================================
   // PR watcher (pr_status / pr_bind / pr_unbind / pr_set_auto_merge)
   // ============================================================
@@ -1134,3 +1141,20 @@ export function createNodeFileSystem(): FileSystemInterface {
     },
   };
 }
+
+// ============================================================
+// expand_zip (PLAN-060) — mirrors server-core's ConfinedZipResult
+// (this package stays dependency-free, same rule as pages)
+// ============================================================
+
+export interface ExpandZipToolMember {
+  originalPath: string;
+  archivePath: string[];
+  storedPath: string;
+  size: number;
+  sha256: string;
+}
+
+export type ExpandZipToolResult =
+  | { ok: true; stagingPath: string; members: ExpandZipToolMember[] }
+  | { ok: false; refusal: { code: string; message: string; limit?: { name: string; value: number } } };

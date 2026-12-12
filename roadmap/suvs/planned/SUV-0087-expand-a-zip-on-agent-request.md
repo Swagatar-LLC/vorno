@@ -22,7 +22,8 @@ Give the agent an `expand_zip` session tool that stages a ZIP through the confin
 - Server-side intake service: the staging parent is `<session working directory>/.vorno/zip-staging/`, chosen by the server from the session's binding, never from tool input. No working directory refuses with a message.
 - The tool accepts one path; the server allows only regular files inside the session's attachments folder or its working directory (realpath checked) and refuses anything else.
 - Workspace setting `defaults.zipStaging`: `enabled` (default `false`) and the five caps with SUV-0085 defaults; values above the ceilings are refused.
-- Helper runtime: the running Bun when the server runs on Bun, else the bundled Bun; helper file from the packaged resources or `CRAFT_ZIP_HELPER`. Missing either refuses as unavailable.
+- Helper runtime: the running Bun (the server runs on Bun in both distributions); helper file from `CRAFT_RESOURCES_BASE/resources/zip-helper/` or `CRAFT_ZIP_HELPER`. Until SUV-0089 packages it, builds have no helper and the tool refuses as unavailable.
+- The tool is advertised to Claude and Pi sessions only while the setting is on; staging resolving outside the project folder (for example through a link) is refused.
 - Tool result: staging path and each member's original path, archive ancestry, stored path, size and SHA-256; refusals return the typed message. Report the configured limit, not the remaining budget.
 - `getFileType` gains `archive` for `.zip`.
 - No attachment-initiated route, packaging or release in this slice.

@@ -109,6 +109,9 @@ export interface SessionScopedToolCallbacks {
    * feature toggle, key) happens inside the callback at call time.
    */
   decide?: import('@craft-agent/session-tools-core').DecisionToolCallbacks;
+
+  /** expand_zip (PLAN-060): stage a ZIP through the server's confined helper. */
+  expandZip?: (path: string) => Promise<import('@craft-agent/session-tools-core').ExpandZipToolResult>;
   /**
    * PR watcher tools (pr_status / pr_bind / pr_unbind / pr_set_auto_merge) for Coding mode. Wired by
    * SessionManager bound to the invoking session; the server-side watcher holds the credentials.

@@ -69,6 +69,7 @@ import { handleArchiveSession } from './handlers/archive-session.ts';
 import { handleSendAgentMessage } from './handlers/send-agent-message.ts';
 import { handleListMessagingChannels, handleUnbindMessagingChannel } from './handlers/messaging.ts';
 import { handleDecide } from './handlers/decide.ts';
+import { handleExpandZip } from './handlers/expand-zip.ts';
 
 // ============================================================
 // Canonical Zod Schemas
@@ -177,6 +178,10 @@ const DecideQuestionSchema = z.object({
     z.record(z.string(), z.union([z.string(), z.null(), z.record(z.string(), z.unknown())])),
     z.array(z.union([z.string(), z.record(z.string(), z.unknown())])),
   ]).optional().describe("choice: object of option key → one-sentence description (2–255 options; null when the key is self-explanatory). score: ordered array of level descriptions, lowest first (2–10). noul: optional { true: '...', false: '...' } descriptions."),
+});
+
+export const ExpandZipSchema = z.object({
+  path: z.string().describe('Absolute path of a .zip file in this session\'s attachments or its project folder'),
 });
 
 export const DecideSchema = z.object({
@@ -633,6 +638,7 @@ Put text/content directly in the 'prompt' parameter. Do NOT pass inline text via
 Only use 'attachments' for existing file paths on disk - the tool loads file content automatically.
 For large files (>2000 lines), use {path, startLine, endLine} to select a portion.`,
 
+  expand_zip: `Expand a ZIP file into a new staging folder inside this session's project folder, in an operating-system sandbox. Accepts one .zip from the session's attachments or project folder. Nested ZIPs open one level deep. Returns the staging folder and, for every file, its original path, the archive it came from, its stored name, size and SHA-256. Refuses the whole ZIP (naming the file and the limit) when it is empty, encrypted, unsafe, or over a size, count, ratio or depth limit; the original is never changed.`,
   decide: `Ask the decision model (Jev, TypeSafe System One) typed questions about text or JSON. It answers with probabilities, never prose: 'choice' picks one of your named options, 'score' places the state on an ordered rubric, 'noul' gives a yes/no probability. Fast (~0.1–0.5 s per call) and cheap; batch mode judges up to 200 items in one call.
 
 Use it to classify, route, tag, rank or triage many items (emails, tickets, rows, search hits), for yes/no checks over a list, or to score against a rubric. Do NOT use it for anything that needs generated text, value extraction or reasoning — use call_llm for those.
@@ -838,6 +844,8 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   { name: 'send_developer_feedback', description: TOOL_DESCRIPTIONS.send_developer_feedback, inputSchema: SendDeveloperFeedbackSchema, executionMode: 'registry', safeMode: 'allow', handler: handleSendDeveloperFeedback },
   { name: 'call_llm', description: TOOL_DESCRIPTIONS.call_llm, inputSchema: CallLlmSchema, executionMode: 'backend', safeMode: 'allow', readOnly: true, handler: null },
   // Decision model (registry — uses ctx.decide from SessionManager; hidden unless the user enabled the decision layer)
+  // ZIP staging (registry — ctx.expandZip from SessionManager; hidden unless the workspace setting is on)
+  { name: 'expand_zip', description: TOOL_DESCRIPTIONS.expand_zip, inputSchema: ExpandZipSchema, executionMode: 'registry', safeMode: 'block', handler: handleExpandZip },
   { name: 'decide', description: TOOL_DESCRIPTIONS.decide, inputSchema: DecideSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleDecide },
   { name: 'spawn_session', description: TOOL_DESCRIPTIONS.spawn_session, inputSchema: SpawnSessionSchema, executionMode: 'backend', safeMode: 'block', handler: null },
   // Browser tool (backend-specific — requires BrowserPaneManager in Electron)
@@ -945,6 +953,8 @@ export interface SessionToolFilterOptions {
    * forgets the option hides it instead of advertising a tool that cannot run.
    */
   includeDecide?: boolean;
+  /** Include `expand_zip` (workspace `defaults.zipStaging.enabled`). Defaults to FALSE. */
+  includeExpandZip?: boolean;
   /** Include `browser_tool` (the "Built-in browser" setting). Defaults to true. */
   includeBrowser?: boolean;
   /** Agent profile. `coding` keeps only {@link CODING_PROFILE_TOOLS}; `default` (when unset) drops {@link CODING_ONLY_TOOLS}. */
@@ -975,6 +985,7 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const includeDeveloperFeedback = options?.includeDeveloperFeedback ?? true;
   const includePages = options?.includePages ?? true;
   const includeDecide = options?.includeDecide ?? false;
+  const includeExpandZip = options?.includeExpandZip ?? false;
   const includeBrowser = options?.includeBrowser ?? true;
   const coding = options?.profile === 'coding';
 
@@ -986,6 +997,9 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
       return false;
     }
     if (!includeDecide && def.name === 'decide') {
+      return false;
+    }
+    if (!includeExpandZip && def.name === 'expand_zip') {
       return false;
     }
     if (!includeBrowser && def.name === 'browser_tool') {
