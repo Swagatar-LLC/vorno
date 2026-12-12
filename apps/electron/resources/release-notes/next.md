@@ -4,6 +4,8 @@ This file collects entries for the next Vorno release. Versioned files belong to
 
 ## Features
 
+- **Expand ZIP files in a sandbox (off by default)** — With `defaults.zipStaging.enabled` turned on for a workspace, the agent gets an `expand_zip` tool that expands a ZIP from the session's attachments or project folder into a new folder under `.vorno/zip-staging/` in the project, inside an operating-system sandbox (Seatbelt on macOS, Landlock and seccomp on Linux 6.2+; not available on Windows). It reports each file's original path, size and SHA-256, opens nested ZIPs one level deep, and refuses the whole ZIP, naming the file and the limit, when it is empty, encrypted, unsafe or over a size, count, ratio or depth limit. The original is never changed. ZIP attachments are now labelled as ZIP files instead of being treated as text. Builds start shipping the helper in a later release; until then the tool reports that it is unavailable. (PLAN-060)
+
 ## Improvements
 
 ## Bug fixes
