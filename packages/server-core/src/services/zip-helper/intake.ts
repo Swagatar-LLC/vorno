@@ -42,18 +42,21 @@ function realOrUndefined(path: string | undefined): string | undefined {
 }
 
 /**
- * Resolve the helper runtime. The server runs on Bun in both the desktop app
- * and the standalone server; the helper file comes from the packaged
- * resources, or CRAFT_ZIP_HELPER for development and tests.
+ * Resolve the helper runtime: the running Bun (standalone server), else the
+ * bundled Bun the desktop app exports as CRAFT_BUN (its main process runs on
+ * Node). The helper file comes from the packaged resources, or
+ * CRAFT_ZIP_HELPER for development and tests.
  */
 export function resolveZipHelperRuntime(env: NodeJS.ProcessEnv = process.env): ZipHelperRuntime | null {
-  if (!process.versions.bun) return null;
+  const bun = process.versions.bun ? process.execPath
+    : env.CRAFT_BUN && isAbsolute(env.CRAFT_BUN) && existsSync(env.CRAFT_BUN) ? env.CRAFT_BUN : undefined;
+  if (!bun) return null;
   const candidates = [
     env.CRAFT_ZIP_HELPER,
     env.CRAFT_RESOURCES_BASE && join(env.CRAFT_RESOURCES_BASE, 'resources', 'zip-helper', 'zip-helper.js'),
   ].filter((value): value is string => !!value);
   const helper = candidates.find(candidate => isAbsolute(candidate) && existsSync(candidate));
-  return helper ? { bun: process.execPath, helper } : null;
+  return helper ? { bun, helper } : null;
 }
 
 export async function expandZipForSession(request: ZipIntakeRequest): Promise<ConfinedZipResult> {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { strToU8, zipSync } from 'fflate';
 import { buildZipHelper } from './build';
-import { expandZipForSession, ZIP_STAGING_DIR } from './intake';
+import { expandZipForSession, resolveZipHelperRuntime, ZIP_STAGING_DIR } from './intake';
 import { zipConfinementAvailable, type ZipHelperRuntime } from './supervisor';
 
 const nativeTest = zipConfinementAvailable() ? test : test.skip;
@@ -118,4 +118,14 @@ nativeTest('files already staged are not expanded again', async () => {
   const result = await expandZipForSession({ path: again, workingDirectory: s.project, attachmentsDir: s.attachments, settings: { enabled: true }, runtime });
   expect(result.ok).toBe(false);
   if (!result.ok) expect(result.refusal.message).toContain('not expanded again');
+});
+
+test('the helper runtime resolves from the packaged layout or the override, never from PATH', () => {
+  const base = mkdtempSync(join(root, 'resources-'));
+  const helperDir = join(base, 'resources', 'zip-helper');
+  mkdirSync(helperDir, { recursive: true });
+  writeFileSync(join(helperDir, 'zip-helper.js'), '');
+  expect(resolveZipHelperRuntime({ CRAFT_RESOURCES_BASE: base })).toEqual({ bun: process.execPath, helper: join(helperDir, 'zip-helper.js') });
+  expect(resolveZipHelperRuntime({ CRAFT_ZIP_HELPER: 'zip-helper.js' })).toBeNull();
+  expect(resolveZipHelperRuntime({})).toBeNull();
 });
