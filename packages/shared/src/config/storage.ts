@@ -1322,7 +1322,7 @@ interface DraftsData {
   updatedAt: number;
 }
 
-const ATTACHMENT_CONTENT_TYPES = new Set(['image', 'pdf', 'text', 'office', 'audio', 'unknown']);
+const ATTACHMENT_CONTENT_TYPES = new Set(['image', 'pdf', 'text', 'office', 'audio', 'archive', 'unknown']);
 
 function isAbsoluteDraftPath(p: string): boolean {
   if (!p) return false;

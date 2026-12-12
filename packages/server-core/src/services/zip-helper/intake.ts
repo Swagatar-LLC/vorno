@@ -71,12 +71,24 @@ export async function expandZipForSession(request: ZipIntakeRequest): Promise<Co
   if (!inside(workingDirectory, input) && !(attachments && inside(attachments, input))) {
     return refuse('only files in this session\'s attachments or its project folder can be expanded', 'invalid');
   }
+  // Staged output is not re-expanded: each call would start fresh depth and byte budgets.
+  if (inside(join(workingDirectory, ZIP_STAGING_DIR), input)) {
+    return refuse('files already staged from a ZIP are not expanded again', 'invalid');
+  }
   if (!request.runtime) return refuse('the ZIP helper is not installed in this build', 'confinement_unavailable');
   const stagingParent = join(workingDirectory, ZIP_STAGING_DIR);
-  try {
-    mkdirSync(stagingParent, { recursive: true, mode: 0o700 });
-  } catch (error) {
-    return refuse(`staging folder could not be created (${(error as NodeJS.ErrnoException).code ?? 'error'})`, 'helper_failed');
+  // Create one level at a time and refuse links, so nothing is created outside
+  // the project folder even if `.vorno` or `zip-staging` is a link.
+  let level = workingDirectory;
+  for (const part of ZIP_STAGING_DIR.split(sep)) {
+    level = join(level, part);
+    try {
+      const stat = lstatSync(level, { throwIfNoEntry: false });
+      if (!stat) mkdirSync(level, { mode: 0o700 });
+      else if (!stat.isDirectory()) return refuse(`${relative(workingDirectory, level)} in the project folder is a link or a file`, 'invalid');
+    } catch (error) {
+      return refuse(`staging folder could not be created (${(error as NodeJS.ErrnoException).code ?? 'error'})`, 'helper_failed');
+    }
   }
   // A link at .vorno or zip-staging must not move staging out of the project folder.
   if (!inside(workingDirectory, realOrUndefined(stagingParent) ?? '')) {

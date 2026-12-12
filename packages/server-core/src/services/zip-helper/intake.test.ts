@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { strToU8, zipSync } from 'fflate';
@@ -78,4 +78,44 @@ nativeTest('a total-byte refusal reports the configured limit and leaves no stag
   expect(result.refusal.limit).toEqual({ name: 'totalBytes', value: 8 });
   expect(result.refusal.message).toContain('packet.zip');
   expect(readdirSync(join(s.project, ZIP_STAGING_DIR))).toEqual([]);
+});
+
+test('a linked .vorno is refused before anything is created outside the project', async () => {
+  const s = session();
+  const outside = join(s.base, 'outside');
+  mkdirSync(outside);
+  symlinkSync(outside, join(s.project, '.vorno'));
+  const result = await expandZipForSession({ path: s.packet, workingDirectory: s.project, attachmentsDir: s.attachments, settings: { enabled: true }, runtime });
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.refusal.message).toContain('link or a file');
+  expect(readdirSync(outside)).toEqual([]);
+});
+
+test('a link inside an allowed folder that points outside is refused', async () => {
+  const s = session();
+  const outside = join(s.base, 'elsewhere.zip');
+  writeFileSync(outside, readFileSync(s.packet));
+  const link = join(s.attachments, 'linked.zip');
+  symlinkSync(outside, link);
+  const result = await expandZipForSession({ path: link, workingDirectory: s.project, attachmentsDir: s.attachments, settings: { enabled: true }, runtime });
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.refusal.message).toContain('attachments or its project folder');
+});
+
+test('a workspace cap above the ceiling is refused, not applied', async () => {
+  const s = session();
+  const result = await expandZipForSession({ path: s.packet, workingDirectory: s.project, attachmentsDir: s.attachments, settings: { enabled: true, limits: { members: 10_001 } }, runtime });
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.refusal.detail).toContain('invalid ZIP staging limit (members)');
+});
+
+nativeTest('files already staged are not expanded again', async () => {
+  const s = session();
+  const staged = join(s.project, ZIP_STAGING_DIR, 'zip-old');
+  mkdirSync(staged, { recursive: true });
+  const again = join(staged, 'member-1');
+  writeFileSync(again, readFileSync(s.packet));
+  const result = await expandZipForSession({ path: again, workingDirectory: s.project, attachmentsDir: s.attachments, settings: { enabled: true }, runtime });
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.refusal.message).toContain('not expanded again');
 });
