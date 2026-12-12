@@ -80,7 +80,7 @@ export function resolveZipStagingLimits(overrides: Partial<ZipStagingLimits> = {
   return limits;
 }
 
-export function checkZipInputSize(size: number, limits: ZipStagingLimits) {
+export function checkZipInputSize(size: number, limits: Pick<ZipStagingLimits, 'inputBytes'>) {
   if (size > limits.inputBytes) throw new Error(`ZIP input byte limit (${limits.inputBytes})`);
 }
 

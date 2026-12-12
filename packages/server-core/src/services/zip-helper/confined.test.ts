@@ -98,7 +98,7 @@ nativeTest('the confined process cannot read beside its input, write outside its
   await Bun.sleep(20);
   expect(accepted).toBe(1);
   const input = join(dir, 'targets.json');
-  writeFileSync(input, JSON.stringify({ sibling, port }));
+  writeFileSync(input, JSON.stringify({ input, sibling, port }));
   try {
     const result = await runConfinedZipStaging({ input, archiveName: 'targets.json', stagingParent: parent, runtime: probe });
     expect(result.ok).toBe(false);
@@ -108,13 +108,16 @@ nativeTest('the confined process cannot read beside its input, write outside its
     const report = JSON.parse(match[1]!) as Record<string, string>;
     console.log(`confinement probe (${process.platform}): ${JSON.stringify(report)}`);
     expect(report.writeInStage).toBe('allowed');
-    for (const key of ['readSibling', 'readSystem', 'writeOutside', 'spawn', 'tcp', 'udp'] as const) {
+    expect(report.asyncWriteInStage).toBe('allowed');
+    for (const key of ['readSibling', 'readSystem', 'writeOutside', 'asyncReadSibling', 'asyncReadSystem', 'asyncWriteOutside',
+      'spawn', 'spawnSelf', 'signalParent', 'tcp', 'udp'] as const) {
       expect([key, report[key]]).not.toEqual([key, 'allowed']);
     }
     // Linux confines after opening the input, so even the input path is closed.
     if (process.platform === 'linux') expect(report.reopenInput).toBe('EACCES');
     expect(accepted).toBe(1);
     expect(existsSync(join(dir, '.staging', 'escaped'))).toBe(false);
+    expect(existsSync(join(dir, '.staging', 'escaped-async'))).toBe(false);
     expect(readdirSync(parent)).toEqual([]);
   } finally {
     server.close();

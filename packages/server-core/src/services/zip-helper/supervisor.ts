@@ -10,8 +10,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { constants } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { resolveZipStagingLimits, type StagedMember, type ZipStagingLimits } from '../zip-staging';
+import { EXIT_CONFINEMENT_UNAVAILABLE } from './confine';
 import { zipRefusal, type ZipRefusal } from './refusal';
 
 export type ZipConfinementBackend = 'sandbox-exec' | 'landlock';
@@ -173,8 +175,15 @@ function runHelper(
       kill();
       if (timedOut) return resolve(refuse(`time limit (${timeoutMs} ms)`, 'timeout'));
       if (overflow) return resolve(refuse('helper reply too large', 'helper_failed'));
-      if (signal === 'SIGXFSZ') return resolve(refuse(`member byte limit (${(fileBlocks * 512) - 1})`));
-      if (signal === 'SIGXCPU') return resolve(refuse(`time limit (${cpuSeconds} s CPU)`, 'timeout'));
+      // The Linux launcher mirrors a signalled worker as 128 + signal number.
+      const mirrored = code !== null && code > 128 ? Object.entries(constants.signals).find(([, n]) => n === code - 128)?.[0] : undefined;
+      const ended = signal ?? mirrored;
+      if (ended === 'SIGXFSZ') return resolve(refuse(`member byte limit (${(fileBlocks * 512) - 1})`));
+      if (ended === 'SIGXCPU') return resolve(refuse(`time limit (${cpuSeconds} s CPU)`, 'timeout'));
+      // Decided by the exit status the launcher alone may use, not by helper-written text.
+      if (backend === 'landlock' && code === EXIT_CONFINEMENT_UNAVAILABLE) {
+        return resolve(refuse('Linux sandbox (Landlock and seccomp) could not be applied', 'confinement_unavailable'));
+      }
       let reply: { ok: boolean; members?: StagedMember[]; detail?: string };
       try {
         reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -183,9 +192,7 @@ function runHelper(
         return resolve(refuse(`helper exited (${signal ?? code})${stderr ? `: ${stderr.slice(0, 300)}` : ''}`, 'helper_failed'));
       }
       if (code !== 0 || !reply.ok) {
-        const detail = reply.detail ?? `helper exited (${signal ?? code})`;
-        const unavailable = /Landlock|seccomp|no_new_privs|libc not found|no confinement backend/.test(detail);
-        return resolve(refuse(detail, unavailable ? 'confinement_unavailable' : undefined));
+        return resolve(refuse(typeof reply.detail === 'string' ? reply.detail.slice(0, 2000) : `helper exited (${signal ?? code})`));
       }
       verifyStage(stage, reply.members ?? []).then(valid => resolve(valid
         ? { ok: true, stagingPath: stage, members: reply.members!, backend }
