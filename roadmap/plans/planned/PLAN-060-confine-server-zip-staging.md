@@ -12,6 +12,7 @@ related-suvs:
   - SUV-0082-decode-preflighted-classic-zip-members.md
   - SUV-0083-accept-common-zip-metadata-variants.md
   - SUV-0084-smoke-test-the-packaged-zip-helper-launcher.md
+  - SUV-0085-stage-bounded-nested-zip-members.md
 blocked-by: []
 ---
 
