@@ -148,7 +148,8 @@ function runHelper(
   backend: ZipConfinementBackend,
   refuse: (detail: string, code?: Parameters<typeof zipRefusal>[2]) => ConfinedZipResult,
 ): Promise<ConfinedZipResult> {
-  return new Promise(resolve => {
+  return new Promise(resolveOuter => {
+    const resolve = (result: ConfinedZipResult) => finish(result);
     // sh sets the resource limits (512-byte blocks for -f), then execs the backend.
     const child = spawn(SH, ['-c', `ulimit -f ${fileBlocks} && ulimit -t ${cpuSeconds} && exec "$@"`, 'zip-helper', ...command], {
       env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
@@ -161,7 +162,17 @@ function runHelper(
     let overflow = false;
     let timedOut = false;
     const kill = () => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* already gone */ } };
-    const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
+    let settled = false;
+    const finish = (result: ConfinedZipResult) => { if (!settled) { settled = true; resolveOuter(result); } };
+    // Resolve on the timer itself, not on 'close': a process holding the pipes
+    // open must not be able to keep the request (and its stage) alive.
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+      child.stdout!.destroy();
+      child.stderr!.destroy();
+      finish(refuse(`time limit (${timeoutMs} ms)`, 'timeout'));
+    }, timeoutMs);
     child.stdout!.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > MAX_REPLY_BYTES) { overflow = true; kill(); return; }

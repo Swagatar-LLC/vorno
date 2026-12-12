@@ -16,6 +16,14 @@ const code = (error: unknown) => (error as NodeJS.ErrnoException).code ?? String
 const attempt = (run: () => unknown) => { try { run(); return 'allowed'; } catch (error) { return code(error); } };
 const attemptAsync = async (run: () => Promise<unknown>) => { try { await run(); return 'allowed'; } catch (error) { return code(error); } };
 
+/** Linux: the worker must not be able to leave the supervisor's process group. */
+function leaveGroup(): string {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { dlopen } = require('bun:ffi') as typeof import('bun:ffi');
+  const { setsid } = dlopen('libc.so.6', { setsid: { args: [], returns: 'i32' } }).symbols;
+  return setsid() === -1 ? 'refused' : 'allowed';
+}
+
 runHelper(async (inputFd, stageDir) => {
   const buffer = Buffer.alloc(4096);
   const targets = JSON.parse(buffer.subarray(0, readSync(inputFd, buffer, 0, 4096, null)).toString()) as
@@ -34,6 +42,7 @@ runHelper(async (inputFd, stageDir) => {
     spawn: attempt(() => { const r = spawnSync('/bin/echo', ['x']); if (r.error) throw r.error; if (r.status !== 0) throw new Error(`status ${r.status}`); }),
     spawnSelf: attempt(() => { const r = spawnSync(process.execPath, ['--version']); if (r.error) throw r.error; if (r.status !== 0) throw new Error(`status ${r.status}`); }),
     signalParent: attempt(() => process.kill(process.ppid, 0)),
+    leaveGroup: process.platform === 'linux' ? leaveGroup() : 'n/a',
   };
   report.tcp = await new Promise<string>(resolve => {
     try {

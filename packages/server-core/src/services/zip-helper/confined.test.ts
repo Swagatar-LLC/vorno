@@ -110,7 +110,7 @@ nativeTest('the confined process cannot read beside its input, write outside its
     expect(report.writeInStage).toBe('allowed');
     expect(report.asyncWriteInStage).toBe('allowed');
     for (const key of ['readSibling', 'readSystem', 'writeOutside', 'asyncReadSibling', 'asyncReadSystem', 'asyncWriteOutside',
-      'spawn', 'spawnSelf', 'signalParent', 'tcp', 'udp'] as const) {
+      'spawn', 'spawnSelf', 'signalParent', 'leaveGroup', 'tcp', 'udp'] as const) {
       expect([key, report[key]]).not.toEqual([key, 'allowed']);
     }
     // Linux confines after opening the input, so even the input path is closed.

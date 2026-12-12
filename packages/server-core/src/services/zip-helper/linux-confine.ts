@@ -13,32 +13,35 @@
  *    spawns the worker from this thread, so every worker thread starts inside
  *    both restrictions.
  * 2. `lockDownWorker` (worker, all threads via SECCOMP_FILTER_FLAG_TSYNC):
- *    refuses exec, process creation, ptrace and signals to other processes,
- *    before any input byte is read.
+ *    refuses exec, process creation, leaving the process group or session,
+ *    ptrace and signals to other processes, before any input byte is read.
+ *    It also dies with the launcher.
  *
  * Each step throws ConfinementUnavailable if it cannot be applied; the caller
  * fails closed.
  */
 import { dlopen, ptr } from 'bun:ffi';
-import { existsSync, openSync } from 'node:fs';
+import { closeSync, existsSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const ARCH = {
   x64: {
     audit: 0xc000003e,
     socket: 41, seccomp: 317, execve: 59, execveat: 322, clone: 56, fork: 57, vfork: 58, ptrace: 101,
-    kill: 62, tkill: 200, tgkill: 234, rtSigqueueinfo: 129, rtTgsigqueueinfo: 297,
+    setsid: 112, setpgid: 109, kill: 62, tkill: 200, tgkill: 234, rtSigqueueinfo: 129, rtTgsigqueueinfo: 297,
     processVmReadv: 310, processVmWritev: 311,
   },
   arm64: {
     audit: 0xc00000b7,
     socket: 198, seccomp: 277, execve: 221, execveat: 281, clone: 220, fork: -1, vfork: -1, ptrace: 117,
-    kill: 129, tkill: 130, tgkill: 131, rtSigqueueinfo: 138, rtTgsigqueueinfo: 240,
+    setsid: 157, setpgid: 154, kill: 129, tkill: 130, tgkill: 131, rtSigqueueinfo: 138, rtTgsigqueueinfo: 240,
     processVmReadv: 270, processVmWritev: 271,
   },
 } as const;
 const NR = { landlockCreate: 444, landlockAddRule: 445, landlockRestrict: 446, ioUringSetup: 425, clone3: 435, pidfdSendSignal: 424 };
 const PR_SET_NO_NEW_PRIVS = 38;
+const PR_SET_PDEATHSIG = 1;
+const SIGKILL = 9;
 const PR_SET_SECCOMP = 22;
 const SECCOMP_MODE_FILTER = 2;
 const SECCOMP_SET_MODE_FILTER = 1;
@@ -122,9 +125,9 @@ function addPathRule(c: ReturnType<typeof libc>, ruleset: number, path: string, 
   const beneath = Buffer.alloc(12);
   beneath.writeBigUInt64LE(BigInt(access), 0);
   beneath.writeInt32LE(fd, 8);
-  if (Number(c.syscall(NR.landlockAddRule, ruleset, 1, Number(ptr(beneath)), 0)) !== 0) {
-    throw new ConfinementUnavailable(`Landlock rule failed for ${path}`);
-  }
+  const added = Number(c.syscall(NR.landlockAddRule, ruleset, 1, Number(ptr(beneath)), 0));
+  closeSync(fd);
+  if (added !== 0) throw new ConfinementUnavailable(`Landlock rule failed for ${path}`);
 }
 
 export interface LauncherPaths { bun: string; helper: string; stage: string }
@@ -169,8 +172,13 @@ export function lockDownWorker(): void {
   const a = arch();
   const c = libc();
   const pid = process.pid;
+  const parent = process.ppid;
+  if (c.prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) !== 0) throw new ConfinementUnavailable('parent-death signal failed');
+  if (process.ppid !== parent) process.exit(1); // launcher already gone
   const { filter, prog } = program([
     ...header(a.audit),
+    // Stay in the supervisor's process group so its wall-clock kill reaches this process.
+    ...deny(a.setsid), ...deny(a.setpgid),
     ...deny(a.execve), ...deny(a.execveat), ...deny(a.fork), ...deny(a.vfork),
     ...deny(NR.clone3, RET_ENOSYS), // libc falls back to clone, checked below
     ...deny(a.ptrace), ...deny(a.processVmReadv), ...deny(a.processVmWritev),

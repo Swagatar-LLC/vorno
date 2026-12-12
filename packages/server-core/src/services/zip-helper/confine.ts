@@ -48,7 +48,9 @@ export async function runHelper(body: HelperBody): Promise<void> {
     });
     if (worker.error) fail(`worker did not start: ${worker.error.message}`, 1);
     if (worker.signal) process.exit(128 + (constants.signals[worker.signal] ?? 0));
-    process.exit(worker.status === EXIT_CONFINEMENT_UNAVAILABLE ? 1 : worker.status ?? 1);
+    // Only this launcher may report a signal (128 + n) or an unavailable sandbox.
+    const status = worker.status ?? 1;
+    process.exit(status === EXIT_CONFINEMENT_UNAVAILABLE || status >= 128 ? 1 : status);
   }
   if (mode === 'linux-worker') {
     const [stageDir, limitsJson] = rest;
