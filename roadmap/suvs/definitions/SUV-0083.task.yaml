@@ -1,0 +1,53 @@
+id: suv-0083-accept-common-zip-metadata-variants
+title: SUV-0083 - Accept common ZIP metadata variants
+goal: Preflight ordinary producer ZIPs without weakening the extraction boundary.
+acceptance_criteria: |
+  Grade against the SUV, not this summary. Require VERDICT: PASS from adversarial-verify.
+  Missing native fixtures, failed commands, changed head, or unverified acceptance must fail.
+  A pass is not authorization to merge, enable intake, or release.
+nodes:
+  - id: scope
+    title: Verify acceptance and dependency scope
+    prompt: |
+      Read-only. Read PLAN-060 and SUV-0083. Pin base revision, list scope, dependencies,
+      and release-only gates. Never use the daily-driver workspace or profile.
+  - id: producer-matrix
+    title: Verify ordinary ZIP producer evidence
+    prompt: |
+      Read-only in the checkout. Inventory benign producer fixtures, versions, variants,
+      expected paths and payload digests. Distinguish Finder and Explorer from proxies.
+      Record missing evidence explicitly. Use only isolated synthetic test directories.
+  - id: decoder-policy
+    title: Review compatibility design independently
+    prompt: |
+      Read-only. Evaluate metadata adapters and their documented limitations. Define how
+      local/central records, descriptors, ZIP64, extras, filenames and attributes reconcile
+      before handing off bounded ranges to fflate. No exploit fixtures or vulnerability reproduction.
+  - id: implement
+    title: Implement the compatibility unit
+    depends_on: [scope, producer-matrix, decoder-policy]
+    prompt: |
+      Reconcile the independent inputs against SUV-0083 before coding. One implementation
+      worktree; no pushes, merges, enabling product routes, or live profile access. Test only
+      documented commands in the relevant package with an isolated HOME, CRAFT_CONFIG_DIR
+      and TMPDIR. Record exact commands, exit codes, and incomplete acceptance items.
+      Scope: ${nodes.scope.output}
+      Producers: ${nodes.producer-matrix.output}
+      Policy: ${nodes.decoder-policy.output}
+  - id: verify
+    title: Verify the exact implementation candidate
+    depends_on: [implement]
+    prompt: |
+      Separate read-only reviewer. Independently inspect the candidate, run focused tests
+      in an isolated test profile, and report each criterion and exact candidate identity.
+      A proxy or green build is not native producer evidence. No broad repository tests.
+      Implementation: ${nodes.implement.output}
+  - id: adversarial-verify
+    title: Challenge the evidence before review
+    depends_on: [verify]
+    prompt: |
+      Separate read-only reviewer. Cross-check the exact candidate and verification against
+      PLAN-060 and SUV-0083. Challenge missing coverage, scope drift and unsafe fallback by
+      source review and benign controls. Do not build exploits or reproduce vulnerabilities.
+      End with VERDICT: PASS or VERDICT: FAIL and the specific evidence.
+      Verification: ${nodes.verify.output}
