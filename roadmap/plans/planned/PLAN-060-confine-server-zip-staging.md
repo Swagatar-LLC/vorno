@@ -10,6 +10,7 @@ related: []
 related-suvs:
   - SUV-0081-preflight-classic-zip-metadata-before-decoding.md
   - SUV-0082-decode-preflighted-classic-zip-members.md
+  - SUV-0083-accept-common-zip-metadata-variants.md
 blocked-by: []
 ---
 
@@ -36,7 +37,7 @@ Extraction by downstream clients, mounting archives, extracting non-ZIP formats,
 
 The server authorizes the attachment and project binding, creates private staging under that project, and runs a narrowly confined helper. Keep untrusted ZIP parsing inside the helper. Treat declared sizes and CRCs as claims, not proof; verify decoded integrity and enforce caps on measured bytes before writing. Publish only a complete result, and clean up failures/timeouts. Existing script-sandbox profiles permit broad reads and are not safe defaults for this helper. `fflate` 0.8.2 does not surface encryption or file attributes; benign ZIP64 decode is not general ZIP64 support.
 
-The initial slice is a read-only classic-ZIP preflight only; no entry point calls it.
+The initial classic-ZIP preflight is an internal slice, not the product's compatibility contract. Before beta, accept normal macOS Finder, Windows Explorer, Info-ZIP and Python seekable and streaming archives as produced. Include Store/Deflate, common extras and comments, classic and ZIP64 data descriptors, ZIP64 size/offset records within service caps, and documented filename decoding. Ignore safe producer metadata without applying it. Keep encrypted, split and unverified inputs intact with an actionable refusal. Check distinct safe stored paths and exact bytes, names and digests through both packaged entry points; an extras-free re-export is not a substitute for this gate.
 
 ## Acceptance
 
