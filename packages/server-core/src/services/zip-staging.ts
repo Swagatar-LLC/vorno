@@ -10,10 +10,11 @@ const ceilings = {
   members: 10_000,
   ratio: 100,
 };
-type ZipStagingLimits = Record<keyof typeof ceilings, number>;
+export type ZipStagingLimits = Record<keyof typeof ceilings, number>;
+export const zipStagingCeilings: Readonly<ZipStagingLimits> = ceilings;
 const maxDepth = 2;
 
-interface StagedMember {
+export interface StagedMember {
   originalPath: string;
   archivePath: string[];
   storedPath: string;
@@ -54,18 +55,47 @@ export async function stageZip(
   privateParent: string,
   overrides: Partial<ZipStagingLimits> = {},
 ): Promise<{ stagingPath: string; members: StagedMember[] }> {
+  const limits = resolveZipStagingLimits(overrides);
+  checkZipInputSize(input.length, limits);
+  const stagingPath = mkdtempSync(join(privateParent, 'zip-stage-'));
+  try {
+    return { stagingPath, members: await stageZipInto(input, stagingPath, limits) };
+  } catch (error) {
+    try {
+      rmSync(stagingPath, { recursive: true, force: true });
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'ZIP staging failed and cleanup did not complete');
+    }
+    throw error;
+  }
+}
+
+export function resolveZipStagingLimits(overrides: Partial<ZipStagingLimits> = {}): ZipStagingLimits {
   const limits = { ...ceilings, ...overrides };
   for (const key of Object.keys(ceilings) as (keyof ZipStagingLimits)[]) {
     if (!Number.isSafeInteger(limits[key]) || limits[key] < 1 || limits[key] > ceilings[key]) {
       throw new Error(`invalid ZIP staging limit (${key})`);
     }
   }
-  function checkInput(size: number) {
-    if (size > limits.inputBytes) throw new Error(`ZIP input byte limit (${limits.inputBytes})`);
-  }
+  return limits;
+}
+
+export function checkZipInputSize(size: number, limits: ZipStagingLimits) {
+  if (size > limits.inputBytes) throw new Error(`ZIP input byte limit (${limits.inputBytes})`);
+}
+
+/**
+ * Stage into an existing empty directory the caller owns. On refusal the
+ * directory may hold partial output; the caller removes it.
+ */
+export async function stageZipInto(
+  input: Buffer,
+  stagingPath: string,
+  limits: ZipStagingLimits,
+): Promise<StagedMember[]> {
+  const checkInput = (size: number) => checkZipInputSize(size, limits);
   checkInput(input.length);
   const outer = Buffer.from(input);
-  const stagingPath = mkdtempSync(join(privateParent, 'zip-stage-'));
   const members: StagedMember[] = [];
   let remainingMembers = limits.members;
   let remainingBytes = limits.totalBytes;
@@ -112,15 +142,6 @@ export async function stageZip(
     }
   }
 
-  try {
-    await stageArchive(outer, []);
-    return { stagingPath, members };
-  } catch (error) {
-    try {
-      rmSync(stagingPath, { recursive: true, force: true });
-    } catch (cleanupError) {
-      throw new AggregateError([error, cleanupError], 'ZIP staging failed and cleanup did not complete');
-    }
-    throw error;
-  }
+  await stageArchive(outer, []);
+  return members;
 }
