@@ -13,6 +13,7 @@ related-suvs:
   - SUV-0083-accept-common-zip-metadata-variants.md
   - SUV-0084-smoke-test-the-packaged-zip-helper-launcher.md
   - SUV-0085-stage-bounded-nested-zip-members.md
+  - SUV-0086-run-zip-staging-in-a-confined-helper.md
 blocked-by: []
 ---
 
