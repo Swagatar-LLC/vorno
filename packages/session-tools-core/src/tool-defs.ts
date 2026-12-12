@@ -615,7 +615,7 @@ Examples:
 - \`key Enter\`
 - \`key k meta\`
 - \`downloads wait 15000\`
-- \`focus [windowId]\` — focus a browser window or pop-up; later commands act on it
+- \`focus [windowId]\` — select a browser window or pop-up; later commands act on it (a hidden window stays hidden)
 - \`windows\` — list current browser windows, pop-ups (with their parent) and ownership state
 - \`release\` — dismiss the agent control overlay when done
 - \`close\` — close and destroy the browser window

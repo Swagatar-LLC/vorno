@@ -177,7 +177,12 @@ export interface BrowserPaneFns {
   goBack: () => Promise<void>;
   goForward: () => Promise<void>;
   evaluate: (expression: string) => Promise<unknown>;
-  focusWindow: (instanceId?: string) => Promise<{ instanceId: string; title: string; url: string }>;
+  /**
+   * Point later commands at a window (the session's main window when no id is given). A hidden
+   * window stays hidden unless `reveal` is set, which shows it without taking keyboard focus;
+   * `reveal` with no id shows the window commands act on now (a selected pop-up included).
+   */
+  focusWindow: (instanceId?: string, options?: { reveal?: boolean }) => Promise<{ instanceId: string; title: string; url: string }>;
   releaseControl: (instanceId?: string) => Promise<BrowserLifecycleActionResult>;
   closeWindow: (instanceId?: string) => Promise<BrowserLifecycleActionResult>;
   hideWindow: (instanceId?: string) => Promise<BrowserLifecycleActionResult>;

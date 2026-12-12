@@ -112,8 +112,11 @@ Array mode (`["fill", "@e5", "any \"text\"; here"]`) skips this parsing entirely
 
 ### `open [--foreground|-f]`
 Create or reuse the session browser window.
-- Default: opens in background
-- `--foreground` / `-f`: focuses in foreground
+- Default: opens in background. Stay in the background unless the user needs
+  to see or act on the page: every command, including `screenshot`, works on a
+  hidden window.
+- `--foreground` / `-f`: shows the window on screen. It does not take keyboard
+  focus, so the user can keep typing in whatever they are working in.
 
 ### `snapshot`
 Returns an accessibility tree with refs and element metadata.
@@ -186,9 +189,11 @@ Debug runtime issues, requests, synchronization points, and download progress.
 `downloads` output includes the resolved local `savePath` when available so you can reference the downloaded file directly.
 
 ### `focus [windowId]` / `windows`
-Manage and inspect browser window ownership and visibility. `focus <id>` also
+Manage and inspect browser window ownership and visibility. `focus <id>`
 selects which window later commands act on (see Pop-up windows below); `focus`
-with no id returns to the session's main window.
+with no id returns to the session's main window. `focus` never shows a window:
+a hidden window stays hidden. Use `open --foreground` to put the selected
+window on screen.
 
 ### Lifecycle commands
 - `release` — dismiss agent overlay, keep window visible for user
@@ -209,6 +214,10 @@ as a **pop-up** of the window whose page opened it:
   or can focus it.
 - `windows` lists it with its own id (for example `browser-3-popup-1`) and a
   `parent:` line naming the opener.
+- It follows its opener's visibility: a pop-up of a hidden window opens
+  hidden, and you drive it like any background window. A sign-in pop-up is
+  the exception: it is shown (without keyboard focus) because it needs the
+  user.
 
 When a `click`, `click-at` or `key` opens one, the result says so:
 
@@ -234,7 +243,7 @@ as its parent.
 When a pop-up closes (the page closes it, the user closes it, or
 `close <popup id>`), it disappears from `windows` and commands return to the
 window that opened it. Closing or destroying the opener closes its pop-ups.
-`open --foreground` while a pop-up is focused brings that pop-up forward.
+`open --foreground` while a pop-up is focused shows that pop-up.
 
 ---
 

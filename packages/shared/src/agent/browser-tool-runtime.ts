@@ -57,7 +57,7 @@ export function getBrowserToolHelp(): string {
     '',
     'Usage:',
     '  --help',
-    '  open [--foreground|-f]                         open browser (background by default)',
+    '  open [--foreground|-f]                         open browser (background by default; --foreground shows it to the user)',
     '  navigate <url>',
     '  snapshot',
     '  find <query>                                   search elements by keyword (matches role, name, value)',
@@ -85,7 +85,7 @@ export function getBrowserToolHelp(): string {
     '  back',
     '  forward',
     '  evaluate <expression>',
-    '  focus [windowId]                               focus a window or pop-up; later commands act on it',
+    '  focus [windowId]                               select a window or pop-up; later commands act on it (does not show it)',
     '  windows',
     '  release [windowId|all]                         dismiss agent overlay (user keeps browsing)',
     '  close [windowId]                               close & destroy the browser window',
@@ -277,7 +277,7 @@ function countActionableNodes(nodes: Array<{ role: string; disabled?: boolean }>
 async function handChallengeToUser(fns: BrowserPaneFns): Promise<string> {
   await fns.releaseControl();
   try {
-    await fns.focusWindow();
+    await fns.focusWindow(undefined, { reveal: true });
     return 'Browser shown — please complete the verification check.';
   } catch {
     return 'The browser window could not be shown — ask the user to open it and complete the verification check.';
@@ -406,7 +406,7 @@ async function waitForForegroundOpenVisibility(args: {
   let usedFocusFallback = false;
   if (state.win && !state.win.isVisible) {
     try {
-      await args.fns.focusWindow(args.instanceId);
+      await args.fns.focusWindow(args.instanceId, { reveal: true });
       usedFocusFallback = true;
       state = await readWindowState();
     } catch {

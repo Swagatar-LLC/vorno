@@ -213,8 +213,12 @@ export interface IBrowserPaneManager {
   /** Bind a browser instance to a session */
   bindSession(id: string, sessionId: string, options?: { workspaceId?: string | null }): void
 
-  /** Focus a browser instance window */
-  focus(id: string): void
+  /**
+   * Make a browser instance the command target and put its window on screen.
+   * `show`: `focused` (default, the user's own request) takes keyboard focus;
+   * `inactive` shows it without taking focus; `none` only moves the target.
+   */
+  focus(id: string, options?: { show?: 'focused' | 'inactive' | 'none' }): void
 
   /** Destroy a browser instance */
   destroyInstance(id: string): void

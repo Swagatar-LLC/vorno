@@ -1127,6 +1127,31 @@ describe('createBrowserTools', () => {
       expect(result.content[0].text).toContain('When you are done using the browser')
     })
 
+    // CBR-372: `focus` is how the agent points commands at a pop-up, so it must not raise it.
+    it('selects a window with focus without asking for it to be shown', async () => {
+      const calls: Array<{ reveal?: boolean } | undefined> = []
+      mockFns.focusWindow = async (instanceId?: string, options?: { reveal?: boolean }) => {
+        calls.push(options)
+        return { instanceId: instanceId ?? 'browser-1', title: 'Viewer', url: 'https://example.com/viewer' }
+      }
+
+      await executeTool(tools, 'browser_tool', { command: 'focus browser-1-popup-1' })
+      expect(calls).toEqual([undefined])
+    })
+
+    it('asks for the window to be shown when a verification check needs the user', async () => {
+      const calls: Array<{ reveal?: boolean } | undefined> = []
+      mockFns.detectChallenge = async () => ({ detected: true, provider: 'google', signals: ['url:google-sorry'] })
+      mockFns.focusWindow = async (instanceId?: string, options?: { reveal?: boolean }) => {
+        calls.push(options)
+        return { instanceId: instanceId ?? 'browser-1', title: 'Check', url: 'https://google.com/sorry' }
+      }
+
+      const result = await executeTool(tools, 'browser_tool', { command: 'navigate google.com/search?q=craft' })
+      expect(result.content[0].text).toContain('Browser shown')
+      expect(calls).toEqual([{ reveal: true }])
+    })
+
     it('routes release command and calls releaseControl without hint', async () => {
       let requestedId: string | undefined
       mockFns.releaseControl = async (instanceId?: string) => {
