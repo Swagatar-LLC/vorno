@@ -126,6 +126,16 @@ export interface WorkspaceConfig {
      */
     pages?: { enabled?: boolean };
 
+    /**
+     * ZIP staging (PLAN-060). Off unless `enabled === true`. Limits override
+     * the defaults (200 MB input and member, 5 GiB total, 10,000 members,
+     * 100:1 ratio) and may only lower them; the server refuses higher values.
+     */
+    zipStaging?: {
+      enabled?: boolean;
+      limits?: { inputBytes?: number; memberBytes?: number; totalBytes?: number; members?: number; ratio?: number };
+    };
+
     /** Feature flag for the Artifact Home surface (ADR-0016, PLAN-025). Default off. */
     artifactsEnabled?: boolean;
 

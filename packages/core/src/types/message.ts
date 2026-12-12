@@ -66,7 +66,7 @@ export interface ToolDisplayMeta {
 /**
  * Attachment type categories
  */
-export type AttachmentType = 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown';
+export type AttachmentType = 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'archive' | 'unknown';
 
 /**
  * Attachment preview for display in user messages (runtime, before storage)

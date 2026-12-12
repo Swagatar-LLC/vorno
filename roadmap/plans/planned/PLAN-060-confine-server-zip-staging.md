@@ -14,6 +14,9 @@ related-suvs:
   - SUV-0084-smoke-test-the-packaged-zip-helper-launcher.md
   - SUV-0085-stage-bounded-nested-zip-members.md
   - SUV-0086-run-zip-staging-in-a-confined-helper.md
+  - SUV-0087-expand-a-zip-on-agent-request.md
+  - SUV-0088-expand-an-attached-zip.md
+  - SUV-0089-package-and-verify-the-zip-helper.md
 blocked-by: []
 ---
 
@@ -53,3 +56,4 @@ The initial classic-ZIP preflight is an internal slice, not the product's compat
 ## Status log
 
 - `2026-12-09` — created in `planned/`; local metadata-only slice, not shipped.
+- `2026-12-12` — SUV-0085 (#257) and SUV-0086 (#258) merged: staging and native confinement on macOS and Linux. Product routes, packaging and beta remain.

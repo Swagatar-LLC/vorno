@@ -39,6 +39,7 @@ import { createSpawnSessionTool, type SpawnSessionFn } from './spawn-session-too
 import { createBrowserTools, type BrowserPaneFns } from './browser-tools.ts';
 import { FEATURE_FLAGS } from '../feature-flags.ts';
 import { isPagesEnabled } from '../pages/capability.ts';
+import { isZipStagingEnabled } from '../workspaces/zip-staging-capability.ts';
 import { getBrowserToolEnabled } from '../config/storage.ts';
 import { isDecisionFeatureActive } from '../decisions/resolve.ts';
 
@@ -235,9 +236,13 @@ export function getSessionScopedTools(
 ): ToolServer {
   // A coding session's tool set depends on its profile inputs, so they are part of its key.
   // The default key is unchanged: the default tool set does not depend on them.
-  const cacheKey = profileOptions?.profile === 'coding'
+  const baseKey = profileOptions?.profile === 'coding'
     ? `${sessionId}::${workspaceRootPath}::coding:${profileOptions.hasEnabledSources ? 1 : 0}:${profileOptions.hasProject ? 1 : 0}`
     : `${sessionId}::${workspaceRootPath}`;
+  // The ZIP setting (PLAN-060) is read per call so turning it on or off changes
+  // the tool set without waiting for the cache to be cleared.
+  const zipStagingEnabled = isZipStagingEnabled(workspaceRootPath);
+  const cacheKey = zipStagingEnabled ? `${baseKey}::zip` : baseKey;
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -285,6 +290,7 @@ export function getSessionScopedTools(
       // `decide` is advertised only while the decision layer is on; the tool list
       // is built per agent, so toggling the setting applies to new sessions.
       includeDecide: isDecisionFeatureActive('decideTool'),
+      includeExpandZip: zipStagingEnabled,
       // Users with external browser tools (Playwright, Puppeteer, etc.) can disable the built-in one.
       includeBrowser: getBrowserToolEnabled(),
       ...profileOptions,

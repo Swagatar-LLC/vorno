@@ -6963,6 +6963,22 @@ export class SessionManager implements ISessionManager {
         // Settings switch, the feature toggle and the key on every call, so an
         // agent that still advertises the tool after the user disabled it gets
         // a clear "not enabled" answer instead of a stale client.
+        // expand_zip (PLAN-060) — the server binds the staging folder to this
+        // session's working directory and the input to its attachments or
+        // project folder; settings are read at call time.
+        expandZip: async (path: string) => {
+          const { expandZipForSession, resolveZipHelperRuntime } = await import('../services/zip-helper/intake')
+          const { getZipStagingSettings } = await import('@craft-agent/shared/workspaces')
+          const result = await expandZipForSession({
+            path,
+            workingDirectory: managed.workingDirectory,
+            attachmentsDir: getSessionAttachmentsPath(managed.workspace.rootPath, managed.id),
+            settings: getZipStagingSettings(managed.workspace.rootPath),
+            runtime: resolveZipHelperRuntime(),
+          })
+          sessionLog.info(result.ok ? `expand_zip staged ${result.members.length} members` : `expand_zip refused (${result.refusal.code})`)
+          return result
+        },
         decide: buildDecisionToolCallbacks({
           sessionId: managed.id,
           log: (message: string) => sessionLog.info(message),

@@ -51,7 +51,7 @@ export function atomicWriteFileSync(filePath: string, data: string): void {
 }
 
 export interface FileAttachment {
-  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown';
+  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'archive' | 'unknown';
   path: string;
   name: string;
   mimeType: string;
@@ -298,7 +298,7 @@ export function resolvePath(filePath: string): string {
  * Determine the type of a file based on extension
  * Falls back to 'text' for unknown extensions (will try to read as text)
  */
-export function getFileType(filePath: string): 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown' {
+export function getFileType(filePath: string): 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'archive' | 'unknown' {
   const ext = extname(filePath).toLowerCase();
 
   if (ext in IMAGE_EXTENSIONS) {
@@ -312,6 +312,10 @@ export function getFileType(filePath: string): 'image' | 'text' | 'pdf' | 'offic
   }
   if (ext in AUDIO_EXTENSIONS) {
     return 'audio';
+  }
+  // PLAN-060: a ZIP is binary; never read it as text.
+  if (ext === '.zip') {
+    return 'archive';
   }
   if (TEXT_EXTENSIONS.has(ext)) {
     return 'text';
@@ -349,6 +353,9 @@ export function getMimeType(filePath: string): string {
     return 'text/plain';
   }
 
+  if (ext === '.zip') {
+    return 'application/zip';
+  }
   return 'application/octet-stream';
 }
 
@@ -407,6 +414,9 @@ export function readFileAttachment(filePath: string): FileAttachment | null {
       // Read Office files as base64 (will be converted to markdown later)
       const buffer = readFileSync(resolved);
       attachment.base64 = buffer.toString('base64');
+    } else if (type === 'archive') {
+      // ZIP bytes travel unchanged; expansion is a separate, confined step (PLAN-060).
+      attachment.base64 = readFileSync(resolved).toString('base64');
     } else if (type === 'audio') {
       // Read audio as base64 — backends that recognize 'audio' decide how to
       // forward it (transcription, native audio input, etc). Backends that

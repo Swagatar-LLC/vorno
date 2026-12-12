@@ -180,6 +180,9 @@ export type {
   McpSourcePrompt,
   McpSourcePromptArgument,
   McpSourcePromptList,
+  // expand_zip types
+  ExpandZipToolResult,
+  ExpandZipToolMember,
   // Decision tool types
   DecisionToolCallbacks,
   DecisionToolQuestionType,

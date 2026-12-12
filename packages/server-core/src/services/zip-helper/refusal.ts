@@ -10,6 +10,7 @@ export type ZipRefusalCode =
   | 'unreadable'
   | 'invalid'
   | 'confinement_unavailable'
+  | 'disabled'
   | 'timeout'
   | 'helper_failed';
 
@@ -50,6 +51,7 @@ const advice: Record<ZipRefusalCode, string> = {
   unreadable: 'The ZIP is encrypted, split, or uses an unsupported format. It was kept as one file and not opened. Re-create it without a password using a standard ZIP tool.',
   invalid: 'The ZIP is damaged or inconsistent. It was kept as one file and not opened.',
   confinement_unavailable: 'ZIP files are not expanded here because no operating-system sandbox is available. The ZIP was kept as one file.',
+  disabled: 'ZIP expansion is off in this workspace\'s settings. The ZIP was kept as one file.',
   timeout: 'Expanding the ZIP took too long and was stopped.',
   helper_failed: 'The ZIP expander stopped unexpectedly.',
 };

@@ -52,3 +52,4 @@ export {
   readStoredPermissionMode,
 } from './storage.ts';
 export type { StoredPermissionModeState } from './storage.ts';
+export { getZipStagingSettings, isZipStagingEnabled } from './zip-staging-capability.ts';

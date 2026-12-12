@@ -146,6 +146,7 @@ export function getFileTypeLabel(type: AttachmentType, mimeType: string, fileNam
     case 'office': return 'Document'
     case 'text': return 'Text'
     case 'image': return 'Image'
+    case 'archive': return 'ZIP'
     default: return 'File'
   }
 }
