@@ -79,7 +79,7 @@ nativeTest('setting on: manifest text and full manifest JSON, original unchanged
   expect(text).toContain('[Attached ZIP: "packet.zip"]');
   expect(text).toContain(`Original kept unchanged at ${s.storedPath}`);
   expect(text).toContain(join(s.project, ZIP_STAGING_DIR));
-  expect(text).toMatch(/- a\.txt -> .+ \| 5 bytes \| sha256 [0-9a-f]{64}/);
+  expect(text).toMatch(/- "a\.txt" -> .+ \| 5 bytes \| sha256 [0-9a-f]{64}/);
   expect(text).toContain('- "b/b.txt" -> ');
   expect(text).toContain('untrusted data');
   const manifestPath = /Full manifest: (.+)$/m.exec(text!)![1]!;
