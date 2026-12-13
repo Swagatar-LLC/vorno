@@ -2402,6 +2402,38 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * Stage the message's attached ZIPs (PLAN-060, SUV-0088). Returns null, having done nothing,
+   * when the workspace setting is off or no ZIP is attached. Paths come from the server: the
+   * session's attachments folder (input) and working directory (staging root).
+   */
+  private async stageAttachedZipsForTurn(
+    managed: ManagedSession,
+    attachments?: FileAttachment[],
+    storedAttachments?: StoredAttachment[],
+  ): Promise<string | null> {
+    if (!attachments?.length && !storedAttachments?.length) return null
+    try {
+      const { getZipStagingSettings } = await import('@craft-agent/shared/workspaces')
+      const settings = getZipStagingSettings(managed.workspace.rootPath)
+      if (settings?.enabled !== true) return null
+      const { stageAttachedZips } = await import('../services/zip-helper/attachment-intake')
+      const { resolveZipHelperRuntime } = await import('../services/zip-helper/intake')
+      const text = await stageAttachedZips({
+        attachments: [...(storedAttachments ?? []), ...(attachments ?? [])],
+        workingDirectory: managed.workingDirectory,
+        attachmentsDir: getSessionAttachmentsPath(managed.workspace.rootPath, managed.id),
+        settings,
+        runtime: resolveZipHelperRuntime(),
+      })
+      if (text) sessionLog.info('Attached ZIP intake ran before the turn')
+      return text
+    } catch (error) {
+      sessionLog.warn('Attached ZIP intake failed:', error instanceof Error ? error.message : error)
+      return null
+    }
+  }
+
+  /**
    * The task context a task's own session sends with this turn: its spec from task.yaml, once and
    * again whenever the spec changes (`taskContextFingerprint`). The session has no messages until a
    * run's verification, so without it "do the task" reached an agent that had never seen the goal.
@@ -9745,6 +9777,10 @@ export class SessionManager implements ISessionManager {
       }
 
       const { thinkingOverride, suggestionHint } = preTurnDecisions ? await preTurnDecisions : { thinkingOverride: null, suggestionHint: null }
+      // Attached ZIPs (PLAN-060, SUV-0088): staged before the turn starts when the workspace
+      // setting is on; the agent gets the manifest or the refusal. Off: nothing runs. Never throws.
+      const attachedZipContext = isCompactCommand ? null : await this.stageAttachedZipsForTurn(managed, attachments, storedAttachments)
+      if (attachedZipContext) turnContext.push(attachedZipContext)
       // Stopped, superseded or deleted while the agent was set up or the pre-turn checks ran: do not
       // start the turn.
       const stoppedMeanwhile = (managed.stopEpoch ?? 0) !== turnStopEpoch
