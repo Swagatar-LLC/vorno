@@ -2412,8 +2412,12 @@ export class SessionManager implements ISessionManager {
     managed: ManagedSession,
     attachments?: FileAttachment[],
     storedAttachments?: StoredAttachment[],
+    turnStopEpoch?: number,
   ): Promise<string | null> {
     if (!attachments?.length && !storedAttachments?.length) return null
+    // Stopped before intake began: stage nothing.
+    const stopped = () => turnStopEpoch !== undefined && (managed.stopEpoch ?? 0) !== turnStopEpoch
+    if (stopped()) return null
     try {
       const { getZipStagingSettings } = await import('@craft-agent/shared/workspaces')
       const settings = getZipStagingSettings(managed.workspace.rootPath)
@@ -2422,6 +2426,8 @@ export class SessionManager implements ISessionManager {
       const { resolveZipHelperRuntime } = await import('../services/zip-helper/intake')
       const abort = new AbortController()
       managed.zipIntakeAbort = abort
+      // Settings were read asynchronously; a Stop in that window must also count.
+      if (stopped()) abort.abort()
       let text: string | null
       try {
         text = await stageAttachedZips({
@@ -9789,7 +9795,7 @@ export class SessionManager implements ISessionManager {
       const { thinkingOverride, suggestionHint } = preTurnDecisions ? await preTurnDecisions : { thinkingOverride: null, suggestionHint: null }
       // Attached ZIPs (PLAN-060, SUV-0088): staged before the turn starts when the workspace
       // setting is on; the agent gets the manifest or the refusal. Off: nothing runs. Never throws.
-      const attachedZipContext = isCompactCommand ? null : await this.stageAttachedZipsForTurn(managed, attachments, storedAttachments)
+      const attachedZipContext = isCompactCommand ? null : await this.stageAttachedZipsForTurn(managed, attachments, storedAttachments, turnStopEpoch)
       if (attachedZipContext) turnContext.push(attachedZipContext)
       // Stopped, superseded or deleted while the agent was set up or the pre-turn checks ran: do not
       // start the turn.
