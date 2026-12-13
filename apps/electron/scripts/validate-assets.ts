@@ -23,6 +23,8 @@ const REQUIRED_ASSETS: string[] = [
   // Resources/app/dist/resources/webui, exactly what this staging check covers.
   join('dist', 'resources', 'webui', 'index.html'),
   join('dist', 'resources', 'webui', 'login.html'),
+  // SUV-0089: confined ZIP helper, packaged from resources/zip-helper/.
+  join('resources', 'zip-helper', 'zip-helper.js'),
 ];
 
 const missing = REQUIRED_ASSETS.filter((p) => !existsSync(p));

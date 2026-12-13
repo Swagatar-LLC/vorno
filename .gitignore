@@ -10,6 +10,7 @@ apps/electron/release
 # Legacy build output of the removed session-mcp-server; never commit a stale local copy
 apps/electron/resources/session-mcp-server/
 apps/electron/resources/pi-agent-server/
+apps/electron/resources/zip-helper/
 
 # code coverage
 coverage
