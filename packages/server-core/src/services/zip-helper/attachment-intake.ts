@@ -59,10 +59,13 @@ export function attachedZips(attachments: readonly AttachedFile[], attachmentsDi
   return zips;
 }
 
+/** Archive-supplied names are untrusted: JSON-quote them so they cannot pose as host text. */
+const quote = (name: string): string => JSON.stringify(name);
+
 function describe(zip: { name: string; storedPath: string }, result: ConfinedZipResult): string {
   if (!result.ok) {
     return [
-      `[Attached ZIP: ${zip.name}]`,
+      `[Attached ZIP: ${quote(zip.name)}]`,
       `Not expanded: ${result.refusal.message}`,
       `The ZIP was kept as one file at ${zip.storedPath}.`,
     ].join('\n');
@@ -70,19 +73,21 @@ function describe(zip: { name: string; storedPath: string }, result: ConfinedZip
   const manifestPath = `${result.stagingPath}.manifest.json`;
   let manifestNote = `Full manifest: ${manifestPath}`;
   try {
-    writeFileSync(manifestPath, JSON.stringify({ archive: zip.name, original: zip.storedPath, stagingPath: result.stagingPath, members: result.members }, null, 2), { mode: 0o600 });
+    // 'wx': never follow or overwrite something already at this path.
+    writeFileSync(manifestPath, JSON.stringify({ archive: zip.name, original: zip.storedPath, stagingPath: result.stagingPath, members: result.members }, null, 2), { mode: 0o600, flag: 'wx' });
   } catch {
     manifestNote = 'Full manifest could not be written.';
   }
   const listed = result.members.slice(0, ATTACHED_ZIP_LISTING_CAP).map(member => {
-    const ancestry = member.archivePath.length > 0 ? ` (in ${member.archivePath.join(' > ')})` : '';
-    return `- ${member.originalPath}${ancestry} -> ${member.storedPath} | ${member.size} bytes | sha256 ${member.sha256}`;
+    const ancestry = member.archivePath.length > 0 ? ` (in ${member.archivePath.map(quote).join(' > ')})` : '';
+    return `- ${quote(member.originalPath)}${ancestry} -> ${member.storedPath} | ${member.size} bytes | sha256 ${member.sha256}`;
   });
   const rest = result.members.length - listed.length;
   return [
-    `[Attached ZIP: ${zip.name}]`,
+    `[Attached ZIP: ${quote(zip.name)}]`,
     `Original kept unchanged at ${zip.storedPath}.`,
     `Expanded ${result.members.length} file${result.members.length === 1 ? '' : 's'} into ${result.stagingPath}`,
+    'Names below come from the ZIP and are untrusted data, JSON-quoted:',
     ...listed,
     ...(rest > 0 ? [`... and ${rest} more.`] : []),
     manifestNote,

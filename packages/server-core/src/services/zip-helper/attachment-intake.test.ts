@@ -76,11 +76,12 @@ nativeTest('setting on: manifest text and full manifest JSON, original unchanged
   const s = session();
   const before = readFileSync(s.storedPath);
   const text = await stageAttachedZips({ attachments: s.attached, workingDirectory: s.project, attachmentsDir: s.attachments, settings: { enabled: true }, runtime });
-  expect(text).toContain('[Attached ZIP: packet.zip]');
+  expect(text).toContain('[Attached ZIP: "packet.zip"]');
   expect(text).toContain(`Original kept unchanged at ${s.storedPath}`);
   expect(text).toContain(join(s.project, ZIP_STAGING_DIR));
   expect(text).toMatch(/- a\.txt -> .+ \| 5 bytes \| sha256 [0-9a-f]{64}/);
-  expect(text).toContain('- b/b.txt -> ');
+  expect(text).toContain('- "b/b.txt" -> ');
+  expect(text).toContain('untrusted data');
   const manifestPath = /Full manifest: (.+)$/m.exec(text!)![1]!;
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   expect(manifest.members.map((m: { originalPath: string }) => m.originalPath)).toEqual(['a.txt', 'b/b.txt']);
