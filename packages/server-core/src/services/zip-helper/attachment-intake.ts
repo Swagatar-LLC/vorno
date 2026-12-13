@@ -30,6 +30,8 @@ export interface AttachedZipIntakeRequest {
   settings: ZipIntakeSettings | undefined;
   runtime: ZipHelperRuntime | null;
   timeoutMs?: number;
+  /** Stopping the turn stops the running helper and skips the remaining ZIPs. */
+  signal?: AbortSignal;
   /** Test seam; defaults to the real intake service. */
   expand?: (request: ZipIntakeRequest) => Promise<ConfinedZipResult>;
 }
@@ -105,6 +107,7 @@ export async function stageAttachedZips(request: AttachedZipIntakeRequest): Prom
   const expand = request.expand ?? expandZipForSession;
   const blocks: string[] = [];
   for (const zip of zips) {
+    if (request.signal?.aborted) return null;
     let result: ConfinedZipResult;
     try {
       result = await expand({
@@ -114,11 +117,13 @@ export async function stageAttachedZips(request: AttachedZipIntakeRequest): Prom
         settings: request.settings,
         runtime: request.runtime,
         timeoutMs: request.timeoutMs,
+        signal: request.signal,
       });
     } catch (error) {
       const detail = `unexpected error (${error instanceof Error ? error.message : String(error)})`;
       result = { ok: false, refusal: zipRefusal(basename(zip.name), detail, 'helper_failed') };
     }
+    if (request.signal?.aborted) return null;
     blocks.push(describe(zip, result));
   }
   return blocks.join('\n\n');

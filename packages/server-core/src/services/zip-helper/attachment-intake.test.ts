@@ -111,3 +111,18 @@ test('no helper in this build: typed refusal, original kept', async () => {
   expect(text).toContain('not expanded here');
   expect(text).toContain(`kept as one file at ${s.storedPath}`);
 });
+
+test('a stopped turn stages nothing further and adds no text', async () => {
+  const s = session();
+  const abort = new AbortController();
+  abort.abort();
+  let calls = 0;
+  const text = await stageAttachedZips({
+    attachments: [{ name: 'packet.zip', storedPath: s.storedPath }],
+    workingDirectory: s.project, attachmentsDir: s.attachments, settings: { enabled: true }, runtime,
+    signal: abort.signal,
+    expand: async () => { calls++; throw new Error('should not run'); },
+  });
+  expect(text).toBeNull();
+  expect(calls).toBe(0);
+});

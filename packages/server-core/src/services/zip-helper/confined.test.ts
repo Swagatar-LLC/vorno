@@ -137,6 +137,23 @@ nativeTest('a helper that never replies is killed at the time limit and its part
   expect(readdirSync(parent)).toEqual([]);
 });
 
+nativeTest('stopping the turn ends the helper and removes the stage', async () => {
+  const hangDir = join(root, 'hang-abort');
+  mkdirSync(hangDir);
+  const hang = { bun: process.execPath, helper: await buildZipHelper(hangDir, join(import.meta.dir, '__fixtures__', 'hang.ts')) };
+  const { dir, parent } = project();
+  const input = join(dir, 'slow.zip');
+  writeFileSync(input, 'x');
+  const abort = new AbortController();
+  const started = Date.now();
+  setTimeout(() => abort.abort(), 300);
+  const result = await runConfinedZipStaging({ input, archiveName: 'slow.zip', stagingParent: parent, runtime: hang, timeoutMs: 30_000, signal: abort.signal });
+  expect(Date.now() - started).toBeLessThan(10_000);
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.refusal.code).toBe('cancelled');
+  expect(readdirSync(parent)).toEqual([]);
+});
+
 nativeTest('a shared total-byte budget exhausted across members is refused as that limit', async () => {
   const { dir, parent } = project();
   const input = join(dir, 'budget.zip');

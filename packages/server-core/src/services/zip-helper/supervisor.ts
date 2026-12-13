@@ -34,6 +34,8 @@ export interface ConfinedZipRequest {
   runtime: ZipHelperRuntime;
   limits?: Partial<ZipStagingLimits>;
   timeoutMs?: number;
+  /** Aborting stops the helper's process group and removes the stage. */
+  signal?: AbortSignal;
   /** Test seam: replaces platform detection. */
   platform?: NodeJS.Platform;
 }
@@ -114,6 +116,7 @@ export async function runConfinedZipStaging(request: ConfinedZipRequest): Promis
   } catch (error) {
     return refuse(`helper setup failed (${(error as NodeJS.ErrnoException).code ?? 'error'})`, 'helper_failed');
   }
+  if (request.signal?.aborted) return refuse('stopped before it started', 'cancelled');
   let stage: string;
   try {
     stage = mkdtempSync(join(parent, 'zip-'));
@@ -129,7 +132,7 @@ export async function runConfinedZipStaging(request: ConfinedZipRequest): Promis
 
   let outcome: ConfinedZipResult;
   try {
-    outcome = await runHelper(confined, blocks, cpuSeconds, request.timeoutMs ?? DEFAULT_TIMEOUT_MS, stage, backend, refuse);
+    outcome = await runHelper(confined, blocks, cpuSeconds, request.timeoutMs ?? DEFAULT_TIMEOUT_MS, stage, backend, refuse, request.signal);
   } catch (error) {
     outcome = refuse((error as Error).message, 'helper_failed');
   }
@@ -151,9 +154,10 @@ function runHelper(
   stage: string,
   backend: ZipConfinementBackend,
   refuse: (detail: string, code?: Parameters<typeof zipRefusal>[2]) => ConfinedZipResult,
+  signal?: AbortSignal,
 ): Promise<ConfinedZipResult> {
   return new Promise(resolveOuter => {
-    const resolve = (result: ConfinedZipResult) => finish(result);
+    const resolve = (result: ConfinedZipResult) => done(result);
     // sh sets the resource limits (512-byte blocks for -f), then execs the backend.
     const child = spawn(SH, ['-c', `ulimit -f ${fileBlocks} && ulimit -t ${cpuSeconds} && exec "$@"`, 'zip-helper', ...command], {
       env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
@@ -170,13 +174,20 @@ function runHelper(
     const finish = (result: ConfinedZipResult) => { if (!settled) { settled = true; resolveOuter(result); } };
     // Resolve on the timer itself, not on 'close': a process holding the pipes
     // open must not be able to keep the request (and its stage) alive.
-    const timer = setTimeout(() => {
+    const stopNow = (result: ConfinedZipResult) => {
       timedOut = true;
       kill();
       child.stdout!.destroy();
       child.stderr!.destroy();
-      finish(refuse(`time limit (${timeoutMs} ms)`, 'timeout'));
-    }, timeoutMs);
+      finish(result);
+    };
+    const timer = setTimeout(() => stopNow(refuse(`time limit (${timeoutMs} ms)`, 'timeout')), timeoutMs);
+    const onAbort = () => { clearTimeout(timer); stopNow(refuse('stopped with the turn', 'cancelled')); };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    const settle = finish;
+    // Always detach the abort listener once a result is in.
+    const done = (result: ConfinedZipResult) => { signal?.removeEventListener('abort', onAbort); settle(result); };
     child.stdout!.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > MAX_REPLY_BYTES) { overflow = true; kill(); return; }

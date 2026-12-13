@@ -1128,6 +1128,8 @@ interface ManagedSession {
   // Incremented by every Stop (cancelProcessing). A turn captures it when it starts: a risk-badge
   // prompt or a turn start that sees it change was stopped meanwhile.
   stopEpoch?: number
+  /** Aborted by Stop: ends attached-ZIP staging still running before the turn (PLAN-060). */
+  zipIntakeAbort?: AbortController
   branchFromMessageId?: string
   // Branch context strategy:
   // - sdk-fork: provider-level fork from parent SDK session
@@ -2418,13 +2420,21 @@ export class SessionManager implements ISessionManager {
       if (settings?.enabled !== true) return null
       const { stageAttachedZips } = await import('../services/zip-helper/attachment-intake')
       const { resolveZipHelperRuntime } = await import('../services/zip-helper/intake')
-      const text = await stageAttachedZips({
-        attachments: [...(storedAttachments ?? []), ...(attachments ?? [])],
-        workingDirectory: managed.workingDirectory,
-        attachmentsDir: getSessionAttachmentsPath(managed.workspace.rootPath, managed.id),
-        settings,
-        runtime: resolveZipHelperRuntime(),
-      })
+      const abort = new AbortController()
+      managed.zipIntakeAbort = abort
+      let text: string | null
+      try {
+        text = await stageAttachedZips({
+          attachments: [...(storedAttachments ?? []), ...(attachments ?? [])],
+          workingDirectory: managed.workingDirectory,
+          attachmentsDir: getSessionAttachmentsPath(managed.workspace.rootPath, managed.id),
+          settings,
+          runtime: resolveZipHelperRuntime(),
+          signal: abort.signal,
+        })
+      } finally {
+        if (managed.zipIntakeAbort === abort) managed.zipIntakeAbort = undefined
+      }
       if (text) sessionLog.info('Attached ZIP intake ran before the turn')
       return text
     } catch (error) {
@@ -10056,6 +10066,8 @@ export class SessionManager implements ISessionManager {
     // Prompts of the stopped turn can no longer be answered, and a turn still being prepared must
     // not start (see the risk-badge path and sendMessage).
     managed.stopEpoch = (managed.stopEpoch ?? 0) + 1
+    // Attached ZIPs still being staged for this turn stop too, and their stage is removed.
+    managed.zipIntakeAbort?.abort()
 
     // Track interruption so the next user message gets a context note
     // telling the LLM the previous response was cut short
