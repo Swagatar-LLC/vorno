@@ -86,6 +86,11 @@ RUN bun run scripts/build-wa-worker.ts
 # so low-RAM build hosts (e.g. 4GB VPS) can complete the build.
 RUN NODE_OPTIONS="--max-old-space-size=4096" bunx vite build --config apps/webui/vite.config.ts
 
+# Confined ZIP helper (PLAN-060), alone in its own directory. CRAFT_ZIP_HELPER
+# points the server at it without changing CRAFT_RESOURCES_BASE for other tools.
+RUN bun scripts/build-zip-helper.ts /app/zip-resources
+ENV CRAFT_ZIP_HELPER=/app/zip-resources/zip-helper/zip-helper.js
+
 # Pre-create .craft-agent so Docker named volumes inherit the correct permissions.
 RUN mkdir -p /home/craftagents/.craft-agent
 

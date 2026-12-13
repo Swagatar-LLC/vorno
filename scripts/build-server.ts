@@ -57,6 +57,7 @@ import {
   buildSubprocessServers,
   getPlatformKey,
 } from './build/common';
+import { buildZipHelperInto } from './build-zip-helper';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -565,6 +566,8 @@ export CRAFT_BUNDLED_ASSETS_ROOT="$ROOT"
 export CRAFT_IS_PACKAGED=true
 export CRAFT_APP_ROOT="$ROOT"
 export CRAFT_RESOURCES_PATH="$ROOT/resources"
+# ZIP helper lookup: $CRAFT_RESOURCES_BASE/resources/zip-helper/zip-helper.js
+export CRAFT_RESOURCES_BASE="$ROOT"
 
 # CLI tools (doc tools use uv + Python scripts)
 export CRAFT_UV="$ROOT/resources/bin/uv"
@@ -710,6 +713,7 @@ ENV CRAFT_IS_PACKAGED=true
 ENV CRAFT_BUNDLED_ASSETS_ROOT=/app
 ENV CRAFT_APP_ROOT=/app
 ENV CRAFT_RESOURCES_PATH=/app/resources
+ENV CRAFT_RESOURCES_BASE=/app
 ENV CRAFT_UV=/app/resources/bin/uv
 ENV CRAFT_SCRIPTS=/app/resources/scripts
 ENV CRAFT_RPC_HOST=0.0.0.0
@@ -847,6 +851,8 @@ async function main(): Promise<void> {
   // Step 5: Assemble resources
   console.log('\n[5/8] Assembling resources...');
   assembleResources(config);
+  // SUV-0089: confined ZIP helper, alone in resources/zip-helper/.
+  console.log(`  Built ZIP helper: ${await buildZipHelperInto(join(outputDir, 'resources'))}`);
 
   // Step 6: Copy production node_modules
   console.log('\n[6/8] Copying production dependencies...');

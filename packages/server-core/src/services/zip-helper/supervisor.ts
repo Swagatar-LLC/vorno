@@ -13,7 +13,7 @@ import { createReadStream, existsSync, lstatSync, mkdtempSync, readdirSync, real
 import { constants } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { resolveZipStagingLimits, type StagedMember, type ZipStagingLimits } from '../zip-staging';
-import { EXIT_CONFINEMENT_UNAVAILABLE } from './confine';
+import { EXIT_CONFINEMENT_UNAVAILABLE } from './exit-codes';
 import { zipRefusal, type ZipRefusal } from './refusal';
 
 export type ZipConfinementBackend = 'sandbox-exec' | 'landlock';

@@ -191,6 +191,13 @@ jobs:
           ls -la "${REL}"
           test -f "${REL}/Vorno-arm64.dmg" || { echo "::error::Vorno-arm64.dmg not found"; exit 1; }
           test -f "${REL}/Vorno-arm64.zip" || { echo "::error::Vorno-arm64.zip not found (Squirrel.Mac auto-update needs it)"; exit 1; }
+          # SUV-0089: the confined ZIP helper must ship, alone in its directory,
+          # at CRAFT_RESOURCES_BASE/resources/zip-helper (Resources/app in a packaged app).
+          ZH="${REL}/mac-arm64/Vorno.app/Contents/Resources/app/resources/zip-helper"
+          test -f "${ZH}/zip-helper.js" || { echo "::error::zip-helper.js not found in Vorno.app"; exit 1; }
+          [ "$(ls -A "${ZH}")" = "zip-helper.js" ] || { echo "::error::zip-helper directory must contain only zip-helper.js"; exit 1; }
+          test -x "${REL}/mac-arm64/Vorno.app/Contents/Resources/app/vendor/bun/bun" || { echo "::error::bundled Bun not found in Vorno.app"; exit 1; }
+          shasum -a 256 "${ZH}/zip-helper.js" "${REL}/mac-arm64/Vorno.app/Contents/Resources/app/vendor/bun/bun"
           if [ "${{ steps.gate.outputs.has_signing }}" = "true" ]; then
             test -f "${REL}/latest-mac.yml" || { echo "::error::latest-mac.yml not found — electron-updater cannot serve updates"; exit 1; }
             echo "Signed release published to Swagatar-LLC/vorno-releases (tag ${GITHUB_REF_NAME})."

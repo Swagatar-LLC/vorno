@@ -24,7 +24,32 @@
 const path = require('path');
 const fs = require('fs');
 
+/**
+ * SUV-0089: fail packaging (before signing and publishing) unless the confined
+ * ZIP helper is in the app, alone in its directory, at
+ * CRAFT_RESOURCES_BASE/resources/zip-helper, and macOS ships the Bun that runs it.
+ * macOS and Linux only.
+ */
+function verifyZipHelper(context) {
+  // Windows has no supported confinement; its build does not ship the helper.
+  if (context.electronPlatformName === 'win32') return;
+  const resourcesBase = context.electronPlatformName === 'darwin'
+    ? path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`, 'Contents', 'Resources', 'app')
+    : path.join(context.appOutDir, 'resources', 'app');
+  const helperDir = path.join(resourcesBase, 'resources', 'zip-helper');
+  const entries = fs.existsSync(helperDir) ? fs.readdirSync(helperDir) : [];
+  if (entries.length !== 1 || entries[0] !== 'zip-helper.js') {
+    throw new Error(`afterPack: ${helperDir} must contain only zip-helper.js (found: ${entries.join(', ') || 'nothing'})`);
+  }
+  if (context.electronPlatformName === 'darwin' && !fs.existsSync(path.join(resourcesBase, 'vendor', 'bun', 'bun'))) {
+    throw new Error('afterPack: bundled Bun (vendor/bun/bun) is missing; the ZIP helper cannot run');
+  }
+  console.log(`afterPack: ZIP helper verified at ${helperDir}`);
+}
+
 module.exports = async function afterPack(context) {
+  verifyZipHelper(context);
+
   // Only process macOS builds
   if (context.electronPlatformName !== 'darwin') {
     console.log('Skipping Liquid Glass icon (not macOS)');
