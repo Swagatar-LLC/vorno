@@ -13,8 +13,9 @@ import { spawnSync } from 'node:child_process';
 import { openSync } from 'node:fs';
 import { constants } from 'node:os';
 
-/** The launcher could not confine; nothing was read. Only the launcher exits with this. */
-export const EXIT_CONFINEMENT_UNAVAILABLE = 78;
+import { EXIT_CONFINEMENT_UNAVAILABLE } from './exit-codes';
+
+export { EXIT_CONFINEMENT_UNAVAILABLE };
 
 export type HelperBody = (inputFd: number, stageDir: string, limitsJson: string) => Promise<void>;
 
