@@ -6,6 +6,7 @@
  * profile grants a listing of the helper's directory and nothing beside it.
  * The runtime finds it at $CRAFT_RESOURCES_BASE/resources/zip-helper/zip-helper.js
  * (resolveZipHelperRuntime in packages/server-core/src/services/zip-helper/intake.ts).
+ * CRAFT_ZIP_HELPER (an absolute path) overrides that lookup; Dockerfile.server uses it.
  *
  * Usage: bun scripts/build-zip-helper.ts <resourcesDir>
  */
