@@ -57,3 +57,4 @@ The initial classic-ZIP preflight is an internal slice, not the product's compat
 
 - `2026-12-09` — created in `planned/`; local metadata-only slice, not shipped.
 - `2026-12-12` — SUV-0085 (#257) and SUV-0086 (#258) merged: staging and native confinement on macOS and Linux. Product routes, packaging and beta remain.
+- `2026-12-13` — SUV-0088 in review (draft PR): attached ZIPs staged server-side before the turn when the setting is on. SUV-0089 packaging remains.

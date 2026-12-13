@@ -12,6 +12,7 @@ export type ZipRefusalCode =
   | 'confinement_unavailable'
   | 'disabled'
   | 'timeout'
+  | 'cancelled'
   | 'helper_failed';
 
 export interface ZipRefusal {
@@ -53,6 +54,7 @@ const advice: Record<ZipRefusalCode, string> = {
   confinement_unavailable: 'ZIP files are not expanded here because no operating-system sandbox is available. The ZIP was kept as one file.',
   disabled: 'ZIP expansion is off in this workspace\'s settings. The ZIP was kept as one file.',
   timeout: 'Expanding the ZIP took too long and was stopped.',
+  cancelled: 'Expanding the ZIP was stopped because the turn was stopped.',
   helper_failed: 'The ZIP expander stopped unexpectedly.',
 };
 

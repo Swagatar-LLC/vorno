@@ -1128,6 +1128,8 @@ interface ManagedSession {
   // Incremented by every Stop (cancelProcessing). A turn captures it when it starts: a risk-badge
   // prompt or a turn start that sees it change was stopped meanwhile.
   stopEpoch?: number
+  /** Aborted by Stop: ends attached-ZIP staging still running before the turn (PLAN-060). */
+  zipIntakeAbort?: AbortController
   branchFromMessageId?: string
   // Branch context strategy:
   // - sdk-fork: provider-level fork from parent SDK session
@@ -2399,6 +2401,52 @@ export class SessionManager implements ISessionManager {
       managed.turnSuggestionHint = suggestionHint
       return { thinkingOverride, suggestionHint }
     })
+  }
+
+  /**
+   * Stage the message's attached ZIPs (PLAN-060, SUV-0088). Returns null, having done nothing,
+   * when the workspace setting is off or no ZIP is attached. Paths come from the server: the
+   * session's attachments folder (input) and working directory (staging root).
+   */
+  private async stageAttachedZipsForTurn(
+    managed: ManagedSession,
+    attachments?: FileAttachment[],
+    storedAttachments?: StoredAttachment[],
+    turnStopEpoch?: number,
+  ): Promise<string | null> {
+    if (!attachments?.length && !storedAttachments?.length) return null
+    // Stopped before intake began: stage nothing.
+    const stopped = () => turnStopEpoch !== undefined && (managed.stopEpoch ?? 0) !== turnStopEpoch
+    if (stopped()) return null
+    try {
+      const { getZipStagingSettings } = await import('@craft-agent/shared/workspaces')
+      const settings = getZipStagingSettings(managed.workspace.rootPath)
+      if (settings?.enabled !== true) return null
+      const { stageAttachedZips } = await import('../services/zip-helper/attachment-intake')
+      const { resolveZipHelperRuntime } = await import('../services/zip-helper/intake')
+      const abort = new AbortController()
+      managed.zipIntakeAbort = abort
+      // Settings were read asynchronously; a Stop in that window must also count.
+      if (stopped()) abort.abort()
+      let text: string | null
+      try {
+        text = await stageAttachedZips({
+          attachments: [...(storedAttachments ?? []), ...(attachments ?? [])],
+          workingDirectory: managed.workingDirectory,
+          attachmentsDir: getSessionAttachmentsPath(managed.workspace.rootPath, managed.id),
+          settings,
+          runtime: resolveZipHelperRuntime(),
+          signal: abort.signal,
+        })
+      } finally {
+        if (managed.zipIntakeAbort === abort) managed.zipIntakeAbort = undefined
+      }
+      if (text) sessionLog.info('Attached ZIP intake ran before the turn')
+      return text
+    } catch (error) {
+      sessionLog.warn('Attached ZIP intake failed:', error instanceof Error ? error.message : error)
+      return null
+    }
   }
 
   /**
@@ -9745,6 +9793,10 @@ export class SessionManager implements ISessionManager {
       }
 
       const { thinkingOverride, suggestionHint } = preTurnDecisions ? await preTurnDecisions : { thinkingOverride: null, suggestionHint: null }
+      // Attached ZIPs (PLAN-060, SUV-0088): staged before the turn starts when the workspace
+      // setting is on; the agent gets the manifest or the refusal. Off: nothing runs. Never throws.
+      const attachedZipContext = isCompactCommand ? null : await this.stageAttachedZipsForTurn(managed, attachments, storedAttachments, turnStopEpoch)
+      if (attachedZipContext) turnContext.push(attachedZipContext)
       // Stopped, superseded or deleted while the agent was set up or the pre-turn checks ran: do not
       // start the turn.
       const stoppedMeanwhile = (managed.stopEpoch ?? 0) !== turnStopEpoch
@@ -10020,6 +10072,8 @@ export class SessionManager implements ISessionManager {
     // Prompts of the stopped turn can no longer be answered, and a turn still being prepared must
     // not start (see the risk-badge path and sendMessage).
     managed.stopEpoch = (managed.stopEpoch ?? 0) + 1
+    // Attached ZIPs still being staged for this turn stop too, and their stage is removed.
+    managed.zipIntakeAbort?.abort()
 
     // Track interruption so the next user message gets a context note
     // telling the LLM the previous response was cut short

@@ -29,6 +29,8 @@ export interface ZipIntakeRequest {
   settings: ZipIntakeSettings | undefined;
   runtime: ZipHelperRuntime | null;
   timeoutMs?: number;
+  /** Stops the helper when the turn is stopped. */
+  signal?: AbortSignal;
 }
 
 function inside(root: string, path: string): boolean {
@@ -99,7 +101,7 @@ export async function expandZipForSession(request: ZipIntakeRequest): Promise<Co
   }
   const limits = request.settings.limits ?? {};
   const result = await runConfinedZipStaging({
-    input, archiveName: name, stagingParent, runtime: request.runtime, limits, timeoutMs: request.timeoutMs,
+    input, archiveName: name, stagingParent, runtime: request.runtime, limits, timeoutMs: request.timeoutMs, signal: request.signal,
   });
   // A shared-budget refusal carries the remaining bytes; report the configured limit.
   if (!result.ok && result.refusal.limit?.name === 'totalBytes') {
