@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { strToU8, zipSync } from 'fflate';
 import { checkAttachmentSizes, formatAttachmentBytes, runtimeMaxMessageBytes } from '@craft-agent/shared/protocol';
 import { ATTACHED_ZIP_LISTING_CAP, attachedZips, stageAttachedZips } from './attachment-intake';
 import { buildZipHelper } from './build';
-import { ZIP_STAGING_DIR } from './intake';
+import { expandZipForSession, ZIP_STAGING_DIR } from './intake';
 import { zipConfinementAvailable, type ZipHelperRuntime } from './supervisor';
 
 const nativeTest = zipConfinementAvailable() ? test : test.skip;
@@ -125,4 +125,20 @@ test('a stopped turn stages nothing further and adds no text', async () => {
   });
   expect(text).toBeNull();
   expect(calls).toBe(0);
+});
+
+nativeTest('a turn stopped after a ZIP was staged removes that stage', async () => {
+  const s = session();
+  const abort = new AbortController();
+  const text = await stageAttachedZips({
+    attachments: s.attached, workingDirectory: s.project, attachmentsDir: s.attachments, settings: { enabled: true }, runtime,
+    signal: abort.signal,
+    expand: async request => {
+      const result = await expandZipForSession(request);
+      abort.abort();
+      return result;
+    },
+  });
+  expect(text).toBeNull();
+  expect(readdirSync(join(s.project, ZIP_STAGING_DIR))).toEqual([]);
 });

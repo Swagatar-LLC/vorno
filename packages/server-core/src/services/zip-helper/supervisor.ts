@@ -174,20 +174,19 @@ function runHelper(
     const finish = (result: ConfinedZipResult) => { if (!settled) { settled = true; resolveOuter(result); } };
     // Resolve on the timer itself, not on 'close': a process holding the pipes
     // open must not be able to keep the request (and its stage) alive.
+    // Always detach the abort listener once a result is in.
+    const done = (result: ConfinedZipResult) => { signal?.removeEventListener('abort', onAbort); finish(result); };
     const stopNow = (result: ConfinedZipResult) => {
       timedOut = true;
       kill();
       child.stdout!.destroy();
       child.stderr!.destroy();
-      finish(result);
+      done(result);
     };
     const timer = setTimeout(() => stopNow(refuse(`time limit (${timeoutMs} ms)`, 'timeout')), timeoutMs);
     const onAbort = () => { clearTimeout(timer); stopNow(refuse('stopped with the turn', 'cancelled')); };
     if (signal?.aborted) onAbort();
     else signal?.addEventListener('abort', onAbort, { once: true });
-    const settle = finish;
-    // Always detach the abort listener once a result is in.
-    const done = (result: ConfinedZipResult) => { signal?.removeEventListener('abort', onAbort); settle(result); };
     child.stdout!.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > MAX_REPLY_BYTES) { overflow = true; kill(); return; }

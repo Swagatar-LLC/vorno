@@ -9,7 +9,7 @@
  * saying the ZIP was kept as one file. No error escapes; an unexpected one
  * becomes a refusal.
  */
-import { realpathSync, writeFileSync } from 'node:fs';
+import { realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, relative, sep } from 'node:path';
 import { expandZipForSession, type ZipIntakeRequest, type ZipIntakeSettings } from './intake';
 import { zipRefusal } from './refusal';
@@ -106,8 +106,17 @@ export async function stageAttachedZips(request: AttachedZipIntakeRequest): Prom
   if (zips.length === 0) return null;
   const expand = request.expand ?? expandZipForSession;
   const blocks: string[] = [];
+  const staged: string[] = [];
+  // A stopped turn gets no ZIP text, so nothing it staged should be left behind.
+  const discard = (): null => {
+    for (const stage of staged) {
+      rmSync(stage, { recursive: true, force: true });
+      rmSync(`${stage}.manifest.json`, { force: true });
+    }
+    return null;
+  };
   for (const zip of zips) {
-    if (request.signal?.aborted) return null;
+    if (request.signal?.aborted) return discard();
     let result: ConfinedZipResult;
     try {
       result = await expand({
@@ -123,7 +132,8 @@ export async function stageAttachedZips(request: AttachedZipIntakeRequest): Prom
       const detail = `unexpected error (${error instanceof Error ? error.message : String(error)})`;
       result = { ok: false, refusal: zipRefusal(basename(zip.name), detail, 'helper_failed') };
     }
-    if (request.signal?.aborted) return null;
+    if (result.ok) staged.push(result.stagingPath);
+    if (request.signal?.aborted) return discard();
     blocks.push(describe(zip, result));
   }
   return blocks.join('\n\n');
