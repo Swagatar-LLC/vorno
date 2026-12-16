@@ -234,8 +234,9 @@ async function downloadBunForServer(config: ServerBuildConfig): Promise<void> {
     rootDir: config.rootDir,
     electronDir: config.electronDir,
   };
-  // The desktop vendor path is shared across targets; only reuse a known native build runtime.
+  // A matching version does not establish baseline CPU support on Linux x64.
   const reuseBuildBun = skipDownload && platform === process.platform && arch === process.arch
+    && !(platform === 'linux' && arch === 'x64')
     && BUN_VERSION === `bun-v${Bun.version}`;
   const bunSource = reuseBuildBun ? process.execPath : join(config.electronDir, 'vendor', 'bun', 'bun');
   if (!reuseBuildBun) await downloadBun(buildConfig);
