@@ -1,14 +1,20 @@
 /**
  * ZIP staging capability (PLAN-060). Node-only: reads workspace config from
- * disk. `defaults.zipStaging.enabled === true` is the sole authority; missing
- * or malformed config is disabled.
+ * disk. Readable workspace configs default to enabled; missing or malformed
+ * configs stay disabled.
  */
 import { loadWorkspaceConfig } from './storage.ts';
 
 export function getZipStagingSettings(workspaceRootPath: string | undefined) {
   if (!workspaceRootPath) return undefined;
   try {
-    return loadWorkspaceConfig(workspaceRootPath)?.defaults?.zipStaging;
+    const config = loadWorkspaceConfig(workspaceRootPath);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return undefined;
+    const defaults = config.defaults;
+    if (defaults !== undefined && (!defaults || typeof defaults !== 'object' || Array.isArray(defaults))) return undefined;
+    const settings = defaults?.zipStaging;
+    if (settings !== undefined && (!settings || typeof settings !== 'object' || Array.isArray(settings))) return undefined;
+    return { ...settings, enabled: settings?.enabled === undefined || settings.enabled === true };
   } catch {
     return undefined;
   }

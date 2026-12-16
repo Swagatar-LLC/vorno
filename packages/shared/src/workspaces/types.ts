@@ -127,7 +127,7 @@ export interface WorkspaceConfig {
     pages?: { enabled?: boolean };
 
     /**
-     * ZIP staging (PLAN-060). Off unless `enabled === true`. Limits override
+     * ZIP staging (PLAN-060). On by default; set `enabled: false` to opt out. Limits override
      * the defaults (200 MB input and member, 5 GiB total, 10,000 members,
      * 100:1 ratio) and may only lower them; the server refuses higher values.
      */
