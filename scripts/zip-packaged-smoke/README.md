@@ -21,7 +21,8 @@ For clean extraction checks, unpack the archive outside the source tree and
 any ancestor `node_modules`, then pass that directory as `--server`, using its
 bundled Bun. Add `--ordinary-only` to run only the ordinary three-file ZIP and
 runtime checks. The standalone check also verifies that the packaged resolver
-finds Pi's entrypoint and its adjacent worker and WASM. This is not a full Pi turn.
+finds Pi's entrypoint, its adjacent worker and WASM, and `dist/interceptor.cjs`
+inside the extracted archive. This is not a full Pi turn.
 
 The harness resolves Bun and `zip-helper.js` with `resolveZipHelperRuntime`
 and the env the product sets (`--server`: `CRAFT_RESOURCES_BASE=$ROOT` from

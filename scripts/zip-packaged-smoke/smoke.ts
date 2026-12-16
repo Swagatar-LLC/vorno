@@ -109,6 +109,9 @@ try {
     const piDir = join(distribution, 'resources/pi-agent-server');
     check('packaged_pi_resolved', host.isPackaged && paths.piServerPath === join(piDir, 'index.js') && paths.nodeRuntimePath === expectedBun
       && ['image-resize-worker.js', 'photon_rs_bg.wasm'].every(file => existsSync(join(piDir, file))), { isPackaged: host.isPackaged, ...paths });
+    const interceptor = join(distribution, 'dist', 'interceptor.cjs');
+    check('packaged_pi_interceptor_resolved', paths.interceptorBundlePath === interceptor && existsSync(interceptor),
+      { expected: interceptor, resolved: paths.interceptorBundlePath ?? null });
   }
   check('runtime_resolved', runtime.bun === expectedBun && helperDirEntries.length === 1 && helperDirEntries[0] === 'zip-helper.js',
     { runtime, helperDirEntries, env });

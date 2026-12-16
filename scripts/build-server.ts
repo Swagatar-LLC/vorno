@@ -234,15 +234,17 @@ async function downloadBunForServer(config: ServerBuildConfig): Promise<void> {
     rootDir: config.rootDir,
     electronDir: config.electronDir,
   };
-  await downloadBun(buildConfig);
-
-  const electronBunPath = join(config.electronDir, 'vendor', 'bun', 'bun');
-  if (!existsSync(electronBunPath)) {
-    throw new Error(`Bun binary not found after download at ${electronBunPath}`);
+  // The desktop vendor path is shared across targets; only reuse a known native build runtime.
+  const reuseBuildBun = skipDownload && platform === process.platform && arch === process.arch
+    && BUN_VERSION === `bun-v${Bun.version}`;
+  const bunSource = reuseBuildBun ? process.execPath : join(config.electronDir, 'vendor', 'bun', 'bun');
+  if (!reuseBuildBun) await downloadBun(buildConfig);
+  if (!existsSync(bunSource)) {
+    throw new Error(`Bun binary not found at ${bunSource}`);
   }
 
   mkdirSync(runtimeDir, { recursive: true });
-  copyFileSync(electronBunPath, bunDest);
+  copyFileSync(bunSource, bunDest);
   await $`chmod +x ${bunDest}`.quiet();
   console.log(`  Bun runtime installed (${(lstatSync(bunDest).size / 1024 / 1024).toFixed(1)} MB)`);
 }
@@ -847,6 +849,12 @@ async function main(): Promise<void> {
   for (const file of BUNDLE_FILES) {
     copyFileSync(join(piBundle, file), join(piResources, file));
   }
+  // Packaged Pi preloads the desktop CJS bundle, not the copied workspace source.
+  console.log('  Building Pi interceptor bundle...');
+  await $`${process.execPath} --no-env-file run build:interceptor`.cwd(electronDir);
+  const interceptor = join('dist', 'interceptor.cjs');
+  mkdirSync(join(outputDir, dirname(interceptor)), { recursive: true });
+  copyFileSync(join(electronDir, interceptor), join(outputDir, interceptor));
   // SUV-0089: confined ZIP helper, alone in resources/zip-helper/.
   console.log(`  Built ZIP helper: ${await buildZipHelperInto(join(outputDir, 'resources'))}`);
 
