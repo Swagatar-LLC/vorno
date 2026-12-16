@@ -34,7 +34,9 @@ const MODULE_DIR: string | null = typeof __dirname === 'string' ? __dirname : nu
 export function sourceCheckoutRoot(moduleDir: string | null = MODULE_DIR): string | null {
   if (!moduleDir) return null
   const root = resolve(moduleDir, '..', '..', '..', '..')
-  return existsSync(join(root, 'packages', 'server-core', 'package.json')) ? root : null
+  // Standalone archives also ship server-core's sources, but not checkout metadata or the lockfile.
+  const hasSourceRoot = existsSync(join(root, '.git')) || existsSync(join(root, 'bun.lock'))
+  return hasSourceRoot && existsSync(join(root, 'packages', 'server-core', 'package.json')) ? root : null
 }
 
 export function isPathInside(path: string, root: string): boolean {

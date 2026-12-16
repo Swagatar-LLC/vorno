@@ -54,10 +54,10 @@ import {
   UV_VERSION,
   downloadBun,
   downloadUv,
-  buildSubprocessServers,
   getPlatformKey,
 } from './build/common';
 import { buildZipHelperInto } from './build-zip-helper';
+import { BUNDLE_FILES, buildPiAgentServer } from '../packages/pi-agent-server/build';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -830,16 +830,7 @@ async function main(): Promise<void> {
 
   // Step 4: Build the Pi agent server subprocess
   console.log('\n[4/8] Building the Pi agent server...');
-  const buildConfig: BuildConfig = {
-    platform,
-    arch,
-    upload: false,
-    uploadLatest: false,
-    uploadScript: false,
-    rootDir,
-    electronDir,
-  };
-  buildSubprocessServers(buildConfig);
+  const piBundle = await buildPiAgentServer();
 
   // Build the WhatsApp worker bundle. Must happen before copyWorkspacePackages
   // so dist/worker.cjs exists when we copy the messaging-whatsapp-worker package.
@@ -850,6 +841,12 @@ async function main(): Promise<void> {
   // Step 5: Assemble resources
   console.log('\n[5/8] Assembling resources...');
   assembleResources(config);
+  // The packaged runtime looks here; the WASM and worker must sit next to index.js.
+  const piResources = join(outputDir, 'resources', 'pi-agent-server');
+  mkdirSync(piResources, { recursive: true });
+  for (const file of BUNDLE_FILES) {
+    copyFileSync(join(piBundle, file), join(piResources, file));
+  }
   // SUV-0089: confined ZIP helper, alone in resources/zip-helper/.
   console.log(`  Built ZIP helper: ${await buildZipHelperInto(join(outputDir, 'resources'))}`);
 
