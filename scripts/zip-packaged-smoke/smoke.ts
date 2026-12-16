@@ -34,9 +34,10 @@ import { strToU8, zipSync } from 'fflate';
 
 const { values } = parseArgs({
   args: process.argv.slice(2),
-  options: { server: { type: 'string' }, desktop: { type: 'string' }, out: { type: 'string' } },
+  options: { server: { type: 'string' }, desktop: { type: 'string' }, out: { type: 'string' }, 'ordinary-only': { type: 'boolean' } },
 });
 if (!!values.server === !!values.desktop) throw new Error('pass exactly one of --server <dir> or --desktop <Vorno.app>');
+if (values['ordinary-only'] && !values.server) throw new Error('--ordinary-only requires --server');
 
 const repo = resolve(import.meta.dir, '..', '..');
 const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex');
@@ -74,8 +75,6 @@ if (resolve(process.execPath) !== resolve(expectedBun)) {
 
 const { resolveZipHelperRuntime, expandZipForSession } = await import(intakeModule) as typeof import('../../packages/server-core/src/services/zip-helper/intake');
 const { runConfinedZipStaging, zipConfinementAvailable } = await import(intakeModule.replace(/intake\.ts$/, 'supervisor.ts')) as typeof import('../../packages/server-core/src/services/zip-helper/supervisor');
-const { buildZipHelper } = await import(join(repo, 'packages', 'server-core', 'src', 'services', 'zip-helper', 'build.ts')) as typeof import('../../packages/server-core/src/services/zip-helper/build');
-
 const runtime = resolveZipHelperRuntime(env as NodeJS.ProcessEnv);
 if (!runtime) throw new Error(`resolveZipHelperRuntime returned null for ${JSON.stringify(env)}`);
 const helperDirEntries = readdirSync(join(runtime.helper, '..'));
@@ -97,6 +96,23 @@ function session() {
 const settings = { enabled: true };
 
 try {
+  if (kind === 'server') {
+    process.env.CRAFT_APP_ROOT = distribution;
+    process.env.CRAFT_RESOURCES_PATH = join(distribution, 'resources');
+    process.env.CRAFT_IS_PACKAGED = 'true';
+    const platformModule = join(distribution, 'packages/server-core/src/runtime/platform-headless.ts');
+    const { createHeadlessPlatform } = await import(platformModule) as typeof import('../../packages/server-core/src/runtime/platform-headless');
+    const host = createHeadlessPlatform();
+    const resolver = join(distribution, 'packages/shared/src/agent/backend/internal/runtime-resolver.ts');
+    const { resolveBackendRuntimePaths } = await import(resolver) as typeof import('../../packages/shared/src/agent/backend/internal/runtime-resolver');
+    const paths = resolveBackendRuntimePaths(host);
+    const piDir = join(distribution, 'resources/pi-agent-server');
+    check('packaged_pi_resolved', host.isPackaged && paths.piServerPath === join(piDir, 'index.js') && paths.nodeRuntimePath === expectedBun
+      && ['image-resize-worker.js', 'photon_rs_bg.wasm'].every(file => existsSync(join(piDir, file))), { isPackaged: host.isPackaged, ...paths });
+    const interceptor = join(distribution, 'dist', 'interceptor.cjs');
+    check('packaged_pi_interceptor_resolved', paths.interceptorBundlePath === interceptor && existsSync(interceptor),
+      { expected: interceptor, resolved: paths.interceptorBundlePath ?? null });
+  }
   check('runtime_resolved', runtime.bun === expectedBun && helperDirEntries.length === 1 && helperDirEntries[0] === 'zip-helper.js',
     { runtime, helperDirEntries, env });
   check('confinement_available', zipConfinementAvailable(), { platform: platform(), arch: arch() });
@@ -122,7 +138,7 @@ try {
   }
 
   // (b) compression-ratio bomb -> typed refusal, no stage, original intact
-  {
+  if (!values['ordinary-only']) {
     const s = session();
     const path = join(s.attachmentsDir, 'ratio.zip');
     writeFileSync(path, zip({ 'zeros.bin': new Uint8Array(4 * 1024 * 1024) }));
@@ -135,7 +151,8 @@ try {
   }
 
   // (c) escape probe under the same confinement with the shipped Bun
-  {
+  if (!values['ordinary-only']) {
+    const { buildZipHelper } = await import(join(repo, 'packages', 'server-core', 'src', 'services', 'zip-helper', 'build.ts')) as typeof import('../../packages/server-core/src/services/zip-helper/build');
     const probeDir = join(root, 'probe-helper');
     mkdirSync(probeDir);
     const probeHelper = await buildZipHelper(probeDir, join(repo, 'packages', 'server-core', 'src', 'services', 'zip-helper', '__fixtures__', 'escape-probe.ts'));

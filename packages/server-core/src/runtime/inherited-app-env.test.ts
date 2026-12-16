@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isPathInside, resolveInheritedAppEnv, sourceCheckoutRoot } from './inherited-app-env'
 
@@ -42,6 +44,23 @@ describe('resolveInheritedAppEnv', () => {
 })
 
 describe('sourceCheckoutRoot', () => {
+  it('does not mistake the standalone package tree for a source checkout', () => {
+    const root = mkdtempSync(join(tmpdir(), 'standalone-root-'))
+    try {
+      const pkg = join(root, 'packages', 'server-core')
+      const runtime = join(pkg, 'src', 'runtime')
+      mkdirSync(runtime, { recursive: true })
+      writeFileSync(join(pkg, 'package.json'), '{}')
+      expect(sourceCheckoutRoot(runtime)).toBeNull()
+
+      // A source snapshot (including the Docker source tree) doesn't need .git.
+      writeFileSync(join(root, 'bun.lock'), '')
+      expect(sourceCheckoutRoot(runtime)).toBe(root)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('finds this monorepo when server-core runs from source', () => {
     const root = sourceCheckoutRoot()
     expect(root).not.toBeNull()
