@@ -30,7 +30,7 @@ process.on('unhandledRejection', (reason) => {
 });
 
 import { parseArgs } from 'util';
-import { dirname, join } from 'path';
+import { basename, dirname, join, relative } from 'path';
 import { fileURLToPath } from 'url';
 import {
   existsSync,
@@ -260,33 +260,32 @@ function copyDependencyTree(
   srcModules: string,
   destModules: string,
   visited: Set<string>,
+  requester = srcModules,
 ): void {
-  if (visited.has(dep)) return;
-  visited.add(dep);
-
-  const src = join(srcModules, dep);
-  if (!existsSync(src)) return;
-
-  // Ensure scope directory exists
-  if (dep.startsWith('@')) {
-    const scope = dep.split('/')[0]!;
-    mkdirSync(join(destModules, scope), { recursive: true });
+  // Match node_modules lookup from the actual requester, stopping at the build's root.
+  let src = join(srcModules, dep);
+  for (let dir = requester; dir !== srcModules; dir = dirname(dir)) {
+    if (basename(dir) === 'node_modules') continue;
+    const candidate = join(dir, 'node_modules', dep);
+    if (existsSync(join(candidate, 'package.json'))) {
+      src = candidate;
+      break;
+    }
   }
+  const key = relative(srcModules, src);
+  if (visited.has(key) || !existsSync(src)) return;
+  visited.add(key);
 
-  const dest = join(destModules, dep);
+  const dest = join(destModules, key);
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(src, dest, { recursive: true, dereference: true });
 
   // Recurse into dependencies
   const pkgPath = join(src, 'package.json');
   if (existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
-      for (const childDep of Object.keys(pkg.dependencies || {})) {
-        copyDependencyTree(childDep, srcModules, destModules, visited);
-      }
-    } catch {
-      // Skip if package.json is malformed
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
+    for (const childDep of Object.keys(pkg.dependencies || {})) {
+      copyDependencyTree(childDep, srcModules, destModules, visited, src);
     }
   }
 }
