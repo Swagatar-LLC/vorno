@@ -30,7 +30,7 @@ process.on('unhandledRejection', (reason) => {
 });
 
 import { parseArgs } from 'util';
-import { dirname, join } from 'path';
+import { basename, dirname, join, relative } from 'path';
 import { fileURLToPath } from 'url';
 import {
   existsSync,
@@ -54,10 +54,10 @@ import {
   UV_VERSION,
   downloadBun,
   downloadUv,
-  buildSubprocessServers,
   getPlatformKey,
 } from './build/common';
 import { buildZipHelperInto } from './build-zip-helper';
+import { BUNDLE_FILES, buildPiAgentServer } from '../packages/pi-agent-server/build';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -234,15 +234,18 @@ async function downloadBunForServer(config: ServerBuildConfig): Promise<void> {
     rootDir: config.rootDir,
     electronDir: config.electronDir,
   };
-  await downloadBun(buildConfig);
-
-  const electronBunPath = join(config.electronDir, 'vendor', 'bun', 'bun');
-  if (!existsSync(electronBunPath)) {
-    throw new Error(`Bun binary not found after download at ${electronBunPath}`);
+  // A matching version does not establish baseline CPU support on Linux x64.
+  const reuseBuildBun = skipDownload && platform === process.platform && arch === process.arch
+    && !(platform === 'linux' && arch === 'x64')
+    && BUN_VERSION === `bun-v${Bun.version}`;
+  const bunSource = reuseBuildBun ? process.execPath : join(config.electronDir, 'vendor', 'bun', 'bun');
+  if (!reuseBuildBun) await downloadBun(buildConfig);
+  if (!existsSync(bunSource)) {
+    throw new Error(`Bun binary not found at ${bunSource}`);
   }
 
   mkdirSync(runtimeDir, { recursive: true });
-  copyFileSync(electronBunPath, bunDest);
+  copyFileSync(bunSource, bunDest);
   await $`chmod +x ${bunDest}`.quiet();
   console.log(`  Bun runtime installed (${(lstatSync(bunDest).size / 1024 / 1024).toFixed(1)} MB)`);
 }
@@ -260,33 +263,32 @@ function copyDependencyTree(
   srcModules: string,
   destModules: string,
   visited: Set<string>,
+  requester = srcModules,
 ): void {
-  if (visited.has(dep)) return;
-  visited.add(dep);
-
-  const src = join(srcModules, dep);
-  if (!existsSync(src)) return;
-
-  // Ensure scope directory exists
-  if (dep.startsWith('@')) {
-    const scope = dep.split('/')[0]!;
-    mkdirSync(join(destModules, scope), { recursive: true });
+  // Match node_modules lookup from the actual requester, stopping at the build's root.
+  let src = join(srcModules, dep);
+  for (let dir = requester; dir !== srcModules; dir = dirname(dir)) {
+    if (basename(dir) === 'node_modules') continue;
+    const candidate = join(dir, 'node_modules', dep);
+    if (existsSync(join(candidate, 'package.json'))) {
+      src = candidate;
+      break;
+    }
   }
+  const key = relative(srcModules, src);
+  if (visited.has(key) || !existsSync(src)) return;
+  visited.add(key);
 
-  const dest = join(destModules, dep);
+  const dest = join(destModules, key);
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(src, dest, { recursive: true, dereference: true });
 
   // Recurse into dependencies
   const pkgPath = join(src, 'package.json');
   if (existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
-      for (const childDep of Object.keys(pkg.dependencies || {})) {
-        copyDependencyTree(childDep, srcModules, destModules, visited);
-      }
-    } catch {
-      // Skip if package.json is malformed
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
+    for (const childDep of Object.keys(pkg.dependencies || {})) {
+      copyDependencyTree(childDep, srcModules, destModules, visited, src);
     }
   }
 }
@@ -831,16 +833,7 @@ async function main(): Promise<void> {
 
   // Step 4: Build the Pi agent server subprocess
   console.log('\n[4/8] Building the Pi agent server...');
-  const buildConfig: BuildConfig = {
-    platform,
-    arch,
-    upload: false,
-    uploadLatest: false,
-    uploadScript: false,
-    rootDir,
-    electronDir,
-  };
-  buildSubprocessServers(buildConfig);
+  const piBundle = await buildPiAgentServer();
 
   // Build the WhatsApp worker bundle. Must happen before copyWorkspacePackages
   // so dist/worker.cjs exists when we copy the messaging-whatsapp-worker package.
@@ -851,6 +844,18 @@ async function main(): Promise<void> {
   // Step 5: Assemble resources
   console.log('\n[5/8] Assembling resources...');
   assembleResources(config);
+  // The packaged runtime looks here; the WASM and worker must sit next to index.js.
+  const piResources = join(outputDir, 'resources', 'pi-agent-server');
+  mkdirSync(piResources, { recursive: true });
+  for (const file of BUNDLE_FILES) {
+    copyFileSync(join(piBundle, file), join(piResources, file));
+  }
+  // Packaged Pi preloads the desktop CJS bundle, not the copied workspace source.
+  console.log('  Building Pi interceptor bundle...');
+  await $`${process.execPath} --no-env-file run build:interceptor`.cwd(electronDir);
+  const interceptor = join('dist', 'interceptor.cjs');
+  mkdirSync(join(outputDir, dirname(interceptor)), { recursive: true });
+  copyFileSync(join(electronDir, interceptor), join(outputDir, interceptor));
   // SUV-0089: confined ZIP helper, alone in resources/zip-helper/.
   console.log(`  Built ZIP helper: ${await buildZipHelperInto(join(outputDir, 'resources'))}`);
 
